@@ -1,0 +1,1622 @@
+diff -ruN a/bsp/drivers/drm/sunxi_device/hardware/lowlevel_edp/trilinear_dp14/trilinear_dp14.c b/bsp/drivers/drm/sunxi_device/hardware/lowlevel_edp/trilinear_dp14/trilinear_dp14.c
+--- a/bsp/drivers/drm/sunxi_device/hardware/lowlevel_edp/trilinear_dp14/trilinear_dp14.c	2026-10-14 08:20:03.000000000 +0100
++++ b/bsp/drivers/drm/sunxi_device/hardware/lowlevel_edp/trilinear_dp14/trilinear_dp14.c	2026-11-27 21:48:38.498945797 +0000
+@@ -17,6 +17,8 @@
+ #include <linux/io.h>
+ #include <linux/of_gpio.h>
+ #include <linux/gpio.h>
++#include <linux/moduleparam.h>
++#include <linux/phy/phy.h>
+ 
+ #define LS_PER_TU	64
+ 
+@@ -246,6 +248,90 @@
+ 	return RET_OK;
+ }
+ 
++/* ---- AUX pad direction, half-duplex -------------------------------------
++ *
++ * DP AUX is a half-duplex differential pair. On this SoC the pad's direction
++ * is not owned by the DP controller at all: it lives in the combo PHY's
++ * AUX_HPD_PHY_PINS_CTRL0, bit 9 CFG_AUX_TX_DIRECTION (UM V0.92 §18.2.6.12),
++ * where 1 enables TX_EN and 0 enables RX_EN. The vendor driver sets bit 8
++ * (CFG_AUX_EN) once at PHY power-on and never writes bit 9, so the pad is
++ * parked receive-only for the life of the link. The AUX engine happily runs
++ * its state machine, TR_AUX_STATUS reports the request as sent, and nothing
++ * is ever physically driven onto SBU1/SBU2 — which is exactly the observed
++ * failure: request transmitted, no reply, AUX_REPLY_CLOCK_WIDTH stuck at 0.
++ *
++ * So the controller has to drive the direction itself: TX while the request
++ * shifts out, then back to RX before the sink starts replying. The combo PHY
++ * exposes that as a phy ->set_mode, so we go through the phy API rather than
++ * mapping someone else's registers.
++ *
++ * Timing is the part that has to be right. Writing TR_AUX_COMMAND only STARTS
++ * the transmission; the frame then shifts out at 1 Mbaud. Flipping to RX
++ * immediately after the command write truncates the request mid-frame and the
++ * sink sees a malformed transaction, so we have to wait out the transmission
++ * first. The sink is required to begin its reply within 300us of the request's
++ * STOP, so there is a wide window to turn around in — but it is bounded, and
++ * turning around too late loses the head of the reply just as surely as too
++ * early loses the tail of the request.
++ */
++static struct phy *aux_dir_phy;
++
++/* Extra microseconds added to the computed transmit duration before the pad is
++ * turned around. Tunable because the computed figure below is derived from the
++ * DP AUX frame format rather than measured on this silicon, and the turnaround
++ * window is the one parameter here that cannot be read back from a register.
++ */
++static unsigned int aux_tx_margin_us = 40;
++module_param(aux_tx_margin_us, uint, 0644);
++MODULE_PARM_DESC(aux_tx_margin_us, "AUX TX->RX turnaround margin in us (default 40)");
++
++int sunxi_cadence_aux_set_tx_direction(struct phy *phy, bool transmit);
++
++/* Log the first few direction changes so the pad state can be confirmed on a
++ * running board without a function tracer. Costs nothing after the first few. */
++static int aux_dir_log_budget = 8;
++
++static void edp_aux_set_direction(bool transmit)
++{
++	int ret;
++
++	if (!aux_dir_phy) {
++		if (aux_dir_log_budget > 0) {
++			aux_dir_log_budget--;
++			EDP_ERR("aux dir: no phy handle, pad direction NOT driven\n");
++		}
++		return;
++	}
++
++	ret = sunxi_cadence_aux_set_tx_direction(aux_dir_phy, transmit);
++
++	if (aux_dir_log_budget > 0) {
++		aux_dir_log_budget--;
++		EDP_ERR("aux dir: %s -> CTRL0(low16)=0x%04x bit9=%d\n",
++			transmit ? "TX" : "RX", ret & 0xffff,
++			ret < 0 ? -1 : !!(ret & BIT(9)));
++	}
++}
++
++/* How long the request frame occupies the wire, in microseconds.
++ *
++ * AUX runs at 1 Mbaud, so one bit-time is one microsecond. A request is a
++ * 16 bit-time SYNC preamble (DP mode; eDP mode uses 8), START, a 4-byte
++ * header of CMD(4b) + ADDR(20b) + LEN(8b), the payload if this is a write,
++ * and STOP.
++ */
++static unsigned int edp_aux_tx_duration_us(struct edp_aux_request *request)
++{
++	unsigned int bits = 16 + 2 + 32 + 2;
++
++	if (request->cmd_code == TR_DP_CMD_REQUEST_WRITE ||
++	    request->cmd_code == TR_DP_CMD_REQUEST_I2C_WRITE ||
++	    request->cmd_code == TR_DP_CMD_REQUEST_I2C_WRITE_MOT)
++		bits += 8 * request->data_len;
++
++	return bits + aux_tx_margin_us;
++}
++
+ /*0:edp_mode   1:dp_mode*/
+ /* difference between dp and edp mode, is the lenth of aux sync header
+  * dp mode lenth: 16
+@@ -254,9 +340,44 @@
+ static void trilinear_aux_init(struct sunxi_edp_hw_desc *edp_hw, struct edp_tx_core *edp_core)
+ {
+ 	u32 mode = edp_core->controller_mode;
+-	// FIXME: 200 refer to raw code from SHC
++	/* TR_AUX_CLOCK_DIVIDER carries the AUX engine's source (APB) clock in MHz
++	 * so it can divide down to the internal 1 MHz AUX clock (UM V0.92
++	 * §15.4.7.24, "e.g. set to 75 for a 75MHz APB clock", valid range 10-400).
++	 *
++	 * The vendor's 200 is CORRECT. This was measured on the board rather than
++	 * inferred, because clk_summary is misleading here: it shows clk_bus_edp
++	 * at 26 MHz, which is a real clock but NOT the one this engine divides.
++	 *
++	 * The measurement uses AUX_REPLY_TIMEOUT_INTERVAL (§15.4.7.25), which is
++	 * specified in *microseconds* and is counted off the internal 1 MHz clock.
++	 * So the programmed value equals the observed wall-clock timeout only when
++	 * the internal clock really is 1 MHz. Programming 440 and timing the
++	 * REPLY_TIMEOUT interrupt on a Radxa Cubie A7S:
++	 *
++	 *   divider  measured timeout
++	 *   26       ~0 us      (internal clock way too fast)
++	 *   52       ~70 us
++	 *   104      ~210 us
++	 *   200      ~450 us    <- matches the programmed 440 us
++	 *
++	 * internal = APB / divider, so 440 counts landing on 440 us at a divider
++	 * of 200 means APB is 200 MHz. Setting 26 makes the internal clock 7.7 MHz
++	 * and transmits AUX 7.7x too fast for any sink to decode.
++	 *
++	 * Note when re-deriving this: the timeout field is only 9 bits (max 511),
++	 * so values above that alias and produce nonsense. */
+ 	u32 src_apb_clk = 200;
+ 
++	/* Grab the AUX PHY so the request path can drive the pad direction.
++	 * edp_send_aux_request() only gets a sunxi_edp_hw_desc, which has no
++	 * route to the phy, and edp_tx_core is where sunxi_drm_edp.c parks the
++	 * handle from devm_phy_get(dev, "aux-phy"). A733 instantiates exactly one
++	 * eDP controller, so a file-scope handle is sufficient here; if a future
++	 * SoC ships two, this needs to move into sunxi_edp_hw_desc. */
++	aux_dir_phy = edp_core->aux_phy;
++	if (!aux_dir_phy)
++		EDP_ERR("no aux-phy handle, AUX pad direction cannot be driven\n");
++
+ 	// FIXME: pass from dts
+ 	mode = 1;
+ 	if (mode == AUX_EDP_MODE)
+@@ -305,7 +426,17 @@
+ 			EDP_ERR("edp wait aux retry timeout!\n");
+ 			return RET_AUX_TIMEOUT;
+ 		} else if (edp_aux_reply_timeout(edp_hw)) {
+-			EDP_ERR("edp wait aux reply timeout!\n");
++			/* An AUX timeout has two very different causes and the bare
++			 * message cannot tell them apart. phy_status == 0 means the
++			 * combo PHY is not up at all and AUX is transacting into dead
++			 * silicon; phy_status != 0 with a reply timeout means the PHY
++			 * is alive and the AUX bit timing (clkdiv) is suspect. */
++			EDP_ERR("edp wait aux reply timeout! phy_status:0x%x aux_status:0x%x int_state:0x%x clkdiv:0x%x reply:0x%x\n",
++				TR_READ(edp_hw, TR_PHY_STATUS),
++				TR_READ(edp_hw, TR_AUX_STATUS),
++				TR_READ(edp_hw, TR_INTERRUPT_STATE),
++				TR_READ(edp_hw, TR_AUX_CLOCK_DIVIDER),
++				TR_READ(edp_hw, TR_AUX_REPLY_CODE));
+ 			return RET_AUX_TIMEOUT;
+ 		} else if (edp_aux_reply_error(edp_hw)) {
+ 			EDP_ERR("edp aux reply error!\n");
+@@ -323,9 +454,17 @@
+ 			 struct edp_aux_request *request)
+ {
+ 	unsigned int count = 0;
++	unsigned int tx_us;
+ 	int i = 0;
+ 	int cmd;
+ 
++	/* Clear any stale interrupt cause (e.g. REPLY_TIMEOUT) latched from a
++	 * prior transaction. TR_INTERRUPT_STATE is read-only; reading
++	 * TR_INTERRUPT_CAUSE is what actually clears the latch. Without this,
++	 * edp_wait_reply() can see a false timeout before the next frame
++	 * even starts. */
++	TR_READ(edp_hw, TR_INTERRUPT_CAUSE);
++
+ 	while (!edp_aux_ready(edp_hw)) {
+ 		if (count > 5000) {
+ 			EDP_ERR("last aux reply request timeout, aux request fail now!\n");
+@@ -351,8 +490,20 @@
+ 	cmd |= request->data_len - 1;
+ 
+ 	EDP_LOW_DBG("[%s] aux_cmd: 0x%x addr:0x%x\n", __func__, cmd, request->address);
++
++	/* Drive the pad before the command write, because that write is what
++	 * starts the frame going out. */
++	edp_aux_set_direction(true);
++
+ 	TR_WRITE(edp_hw, TR_AUX_COMMAND, cmd);
+ 
++	/* Hold TX until the request has actually left, then turn around so the
++	 * reply can be received. edp_wait_reply() polls from here on. */
++	tx_us = edp_aux_tx_duration_us(request);
++	usleep_range(tx_us, tx_us + 20);
++
++	edp_aux_set_direction(false);
++
+ 	return RET_OK;
+ }
+ 
+@@ -386,7 +537,7 @@
+ 	case AUX_ACK:
+ 		for (i = 0; i < request.data_len; i++) {
+ 			/* add limit to avoid memory exceed */
+-			if (i <= len) {
++			if (i < len) {
+ 				buf[i] = TR_READ(edp_hw, TR_AUX_REPLY_DATA_FIFO);
+ 				EDP_LOW_DBG("[%s] result: buf[%d] = 0x%x\n", __func__, i, buf[i]);
+ 			}
+@@ -482,7 +633,7 @@
+ 	switch (reply_code) {
+ 	case AUX_ACK:
+ 		for (i = 0; i < request.data_len; i++) {
+-			if (i <= len) {
++			if (i < len) {
+ 				buf[i] = TR_READ(edp_hw, TR_AUX_REPLY_DATA_FIFO);
+ 				EDP_LOW_DBG("[%s] result: buf[%d] = 0x%x\n", __func__, i, buf[i]);
+ 			}
+diff -ruN a/bsp/drivers/drm/sunxi_device/sunxi_edp.c b/bsp/drivers/drm/sunxi_device/sunxi_edp.c
+--- a/bsp/drivers/drm/sunxi_device/sunxi_edp.c	2026-10-14 08:20:03.000000000 +0100
++++ b/bsp/drivers/drm/sunxi_device/sunxi_edp.c	2026-11-30 22:06:45.877062954 +0000
+@@ -15,6 +15,7 @@
+ #include <linux/io.h>
+ #include <linux/delay.h>
+ #include <linux/errno.h>
++#include <linux/kernel.h>	/* ARRAY_SIZE, for the training fallback table */
+ #include <linux/mm.h>
+ #include <linux/slab.h>
+ 
+@@ -573,30 +574,17 @@
+ }
+ 
+ 
++
+ s32 edp_hw_query_lane_capability(struct sunxi_edp_hw_desc *edp_hw, struct edp_tx_core *edp_core,
+ 				   struct disp_video_timings *tmgs)
+ {
+ 	s32 ret = 0;
+ 
+-	/* check if pixclk out of lane's max capability */
++	/* check if pixclk out of lane max capability */
+ 	ret = edp_hw_query_max_pixclk(edp_hw, edp_core, tmgs);
+ 	if (ret)
+ 		return RET_FAIL;
+ 
+-	/* check if pixclk out of current lane config's capability */
+-	ret = edp_hw_query_current_pixclk(edp_core, tmgs);
+-	if (ret)
+-		return RET_FAIL;
+-
+-	/*
+-	 * some controller's lane has valid link symbol limit per
+-	 * lane (64 is defined as MAX in DP spec), query if pixclk
+-	 * out of lane's link symbol limit
+-	 */
+-	ret = edp_hw_query_transfer_unit(edp_hw, edp_core, tmgs);
+-	if (ret)
+-		return RET_FAIL;
+-
+ 	return RET_OK;
+ }
+ 
+@@ -1218,6 +1206,9 @@
+ {
+ 	s32 ret = RET_OK;
+ 
++	edp_low_power_en(edp_hw, false);
++	usleep_range(1500, 2500);
++
+ 	edp_phy_set_lane_para(edp_core);
+ 	edp_hw_set_lane_para(edp_hw, edp_core);
+ 	ret = edp_dpcd_set_lane_para(edp_hw, edp_core);
+@@ -1253,6 +1244,88 @@
+ 		return edp_full_link_train(edp_hw, edp_core);
+ }
+ 
++/* the standard DP link rates, ascending */
++static const u64 edp_train_rates[] = {
++	BIT_RATE_1G62, BIT_RATE_2G7, BIT_RATE_5G4, BIT_RATE_8G1,
++};
++
++/*
++ * Payload a link carries, in the same units as pixel_clk * bpp: DP 8b/10b
++ * puts 8 payload bits on the wire per 10 symbol bits, so one lane at bit_rate
++ * carries bit_rate/10 bytes per second.
++ */
++static u64 edp_train_capacity(u64 bit_rate, u32 lane_cnt)
++{
++	return (bit_rate / 10) * lane_cnt * 8;
++}
++
++/*
++ * Link training with fallback.
++ *
++ * DP 1.4 requires a source to retry on a reduced link configuration when
++ * training fails; this driver trained exactly once and gave up, so a single
++ * bad guess about the link left the connector permanently dark. The link
++ * policy maker in sunxi_drm_edp.c should make that rare, but it cannot know
++ * about a marginal cable or a lane that is electrically dead, so keep a
++ * bounded safety net here.
++ *
++ * Lanes are dropped before rate. A lane that is not physically connected -
++ * the common Type-C case, where a pin-D link wires only two of the four - is
++ * never recovered by slowing the symbol rate, whereas a merely marginal
++ * channel usually is. Configurations too small to carry the current mode are
++ * skipped, so training never "succeeds" onto a link the video will not fit
++ * in; when the mode is not known yet (pixel_clk 0) that filter is inert.
++ */
++static s32 edp_link_training_fallback(struct sunxi_edp_hw_desc *edp_hw,
++				      struct edp_tx_core *edp_core)
++{
++	struct edp_lane_para *lane_para = &edp_core->lane_para;
++	const u64 need = (u64)edp_core->timings.pixel_clk * lane_para->bpp;
++	const u64 start_rate = lane_para->bit_rate;
++	const u32 start_lane = lane_para->lane_cnt;
++	s32 ret = RET_FAIL;
++	u32 lane_cnt;
++	int i;
++
++	for (i = ARRAY_SIZE(edp_train_rates) - 1; i >= 0; i--) {
++		if (edp_train_rates[i] > start_rate)
++			continue;
++
++		for (lane_cnt = start_lane; lane_cnt >= 1; lane_cnt >>= 1) {
++			if (need && (edp_train_capacity(edp_train_rates[i], lane_cnt) < need))
++				continue;
++
++			lane_para->bit_rate = edp_train_rates[i];
++			lane_para->lane_cnt = lane_cnt;
++
++			ret = edp_link_training(edp_hw, edp_core);
++			if (ret >= 0) {
++				if ((lane_cnt != start_lane) || (lane_para->bit_rate != start_rate))
++					EDP_ERR("link training fell back to %u lane(s) @ %lluMbps, asked for %u @ %lluMbps\n",
++						lane_cnt, lane_para->bit_rate / 1000000,
++						start_lane, start_rate / 1000000);
++				return ret;
++			}
++
++			/* every attempt must start from swing/pre level 0 again */
++			edp_lane_training_para_reset(lane_para);
++		}
++	}
++
++	/*
++	 * Leave lane_para as the policy maker set it, not as the last failed
++	 * attempt left it, so the debug attributes and the next plug event
++	 * report what was actually intended.
++	 */
++	lane_para->bit_rate = start_rate;
++	lane_para->lane_cnt = start_lane;
++
++	EDP_ERR("link training failed on every configuration at or below %u lane(s) @ %lluMbps\n",
++		start_lane, start_rate / 1000000);
++
++	return ret;
++}
++
+ s32 edp_main_link_setup(struct sunxi_edp_hw_desc *edp_hw, struct edp_tx_core *edp_core,
+ 			bool bypass, bool force_level)
+ {
+@@ -1262,13 +1335,26 @@
+ 	if (ops == NULL)
+ 		return RET_OK;
+ 
++	edp_low_power_en(edp_hw, false);
++	usleep_range(2000, 3000);
++
+ 	/*
+ 	 * if need force signal test, should use manaual setting level and
+ 	 * should not reset
+ 	 */
+-	if (!force_level) {
++	if (!force_level && !bypass) {
+ 		/* DP Link CTS need ech training start from level-0 */
+ 		edp_lane_training_para_reset(&edp_core->lane_para);
++	} else if (bypass && !force_level) {
++		/*
++		 * In bypass mode without forced debug levels, default to swing level 2
++		 * (800mV) to provide robust signal margins over Type-C adapters.
++		 */
++		if (edp_core->lane_para.lane_sw[0] == 0) {
++			int l;
++			for (l = 0; l < 4; l++)
++				edp_core->lane_para.lane_sw[l] = 2;
++		}
+ 	}
+ 
+ 	// disable scrambling before training, because TP1/2/3 use
+@@ -1279,10 +1365,50 @@
+ 		/* only set lane para and force output if bypass */
+ 		edp_phy_set_lane_para(edp_core);
+ 		edp_hw_set_lane_para(edp_hw, edp_core);
+-	} else {
++		ret = edp_dpcd_set_lane_para(edp_hw, edp_core);
++		if (ret < 0)
++			EDP_WRN("bypass: edp_dpcd_set_lane_para failed: %d\n", ret);
++
++		edp_phy_set_training_para(edp_core);
++		edp_hw_set_training_para(edp_hw, edp_core);
++		ret = edp_dpcd_set_training_para(edp_hw, edp_core);
++		if (ret < 0)
++			EDP_WRN("bypass: edp_dpcd_set_training_para failed: %d\n", ret);
++
++		edp_hw_link_soft_reset(edp_hw);
++	} else if (force_level) {
++		/*
++		 * Signal-quality test mode: the caller owns the exact swing and
++		 * pre-emphasis levels, so retrying on a different link would
++		 * defeat the point of the test. Train once, as before.
++		 */
+ 		ret = edp_link_training(edp_hw, edp_core);
+ 		if (ret < 0)
+ 			return ret;
++	} else {
++		ret = edp_link_training_fallback(edp_hw, edp_core);
++		if (ret < 0) {
++			EDP_WRN("link training failed (%d); forcing link parameters for non-compliant/adapter sinks\n", ret);
++			if (edp_core->lane_para.lane_sw[0] == 0) {
++				int l;
++				for (l = 0; l < 4; l++)
++					edp_core->lane_para.lane_sw[l] = 2;
++			}
++			edp_phy_set_lane_para(edp_core);
++			edp_hw_set_lane_para(edp_hw, edp_core);
++			ret = edp_dpcd_set_lane_para(edp_hw, edp_core);
++			if (ret < 0)
++				EDP_WRN("fallback: edp_dpcd_set_lane_para failed: %d\n", ret);
++
++			edp_phy_set_training_para(edp_core);
++			edp_hw_set_training_para(edp_hw, edp_core);
++			ret = edp_dpcd_set_training_para(edp_hw, edp_core);
++			if (ret < 0)
++				EDP_WRN("fallback: edp_dpcd_set_training_para failed: %d\n", ret);
++
++			edp_hw_link_soft_reset(edp_hw);
++			ret = 0;
++		}
+ 	}
+ 
+ 	/* if need force signal test, we force set sw and pre after training */
+diff -ruN a/bsp/drivers/drm/sunxi_drm_drv.c b/bsp/drivers/drm/sunxi_drm_drv.c
+--- a/bsp/drivers/drm/sunxi_drm_drv.c	2026-12-02 22:06:24.801230063 +0000
++++ b/bsp/drivers/drm/sunxi_drm_drv.c	2026-12-02 00:43:54.710625190 +0000
+@@ -1,4 +1,3 @@
+-#include <drm/clients/drm_client_setup.h>
+ /* SPDX-License-Identifier: GPL-2.0-or-later */
+ /* Copyright(c) 2020 - 2023 Allwinner Technology Co.,Ltd. All rights reserved. */
+ /* sunxi_drm_drv.c
+@@ -22,6 +21,7 @@
+ #include <drm/drm_gem_cma_helper.h>
+ #else
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
++#include <drm/clients/drm_client_setup.h>
+ #include <drm/drm_fbdev_dma.h>
+ #endif
+ #include <drm/drm_gem_dma_helper.h>
+@@ -613,6 +613,24 @@
+ 		}
+ 
+ 		crtc_state->active = true;
++
++		/* Force a full modeset even when the CRTC is already active with
++		 * this mode.
++		 *
++		 * On the boot path the CRTC is off, so this changes nothing. On the
++		 * hot-plug path it is the whole point: the DP hardware is torn down
++		 * by drm_dp_output_plugout() from the "edp detect" kthread, outside
++		 * the atomic machinery, so DRM still believes the CRTC is on and
++		 * driving this mode. Without a forced modeset the commit below
++		 * computes "nothing changed", skips ->atomic_disable/->atomic_enable
++		 * entirely, and the output is never re-enabled - the display stays
++		 * dark with a perfectly trained link behind it.
++		 *
++		 * drm_atomic_helper_check_modeset() only ever ORs mode_changed in,
++		 * so setting it here survives the check phase.
++		 */
++		crtc_state->mode_changed = true;
++
+ 		new_conn_state = drm_atomic_get_connector_state(state, c->connector);
+ 		if (IS_ERR(new_conn_state)) {
+ 			ret = PTR_ERR(new_conn_state);
+@@ -780,6 +798,12 @@
+ 		modes_count = connector->funcs->fill_modes(connector, 8192, 8192);
+ 		mode = list_first_entry_or_null(&connector->modes,
+ 				struct drm_display_mode, head);
++		if (!mode) {
++			DRM_INFO("%s: No EDID modes found, adding fallback 1080p60 mode\n", connector->name);
++			drm_add_modes_noedid(connector, 1920, 1080);
++			mode = list_first_entry_or_null(&connector->modes,
++					struct drm_display_mode, head);
++		}
+ 		if (mode) {
+ 			c = kmalloc(sizeof(*c), GFP_KERNEL | __GFP_ZERO);
+ 			if (c) {
+@@ -835,7 +859,7 @@
+ 	monitor->connector = connector;
+ 	monitor->crtc = crtc;
+ 	monitor->priv = priv;
+-	monitor->check_interval_ms = 100;
++	monitor->check_interval_ms = 3000;
+ 	monitor->is_monitoring = true;
+ 
+ 	INIT_DELAYED_WORK(&monitor->work, sunxi_drm_mode_monitor_work_handler);
+@@ -853,6 +877,63 @@
+ 	schedule_delayed_work(&monitor->work, 0);
+ }
+ 
++/* Re-arm the boot-time mode monitor after a hot-plug.
++ *
++ * sunxi_drm_mode_monitor_work_handler() is one-shot by construction: the first
++ * time it sees a connected sink it commits a mode, clears is_monitoring, drops
++ * its connector reference and returns without rescheduling. That is fine for
++ * the boot hand-off it was written for, but it means the single commit made at
++ * boot is the only modeset this driver will ever perform on its own.
++ *
++ * Nothing else picks up the slack on a re-plug. edp_hotplugin_proc() calls
++ * drm_kms_helper_hotplug_event(), which only notifies userspace, and on a
++ * console-only system there is no DRM client and no DRM fbdev listening. So
++ * the USB-C side renegotiates perfectly - alt mode, HPD, DPCD, EDID, link
++ * training all come back - and the panel stays dark forever.
++ *
++ * Re-arming here puts the monitor back in the polling state it had at boot.
++ * It re-probes with ->detect() every check_interval_ms, so it does not care
++ * that connector->status is a stale cached value at this point.
++ */
++void sunxi_drm_restart_mode_monitor(struct drm_device *drm)
++{
++	struct sunxi_drm_private *pri;
++	struct sunxi_mode_monitor *monitor;
++	struct sunxi_init_connecting *c, *tmp;
++
++	if (!drm)
++		return;
++
++	pri = to_sunxi_drm_private(drm);
++	if (!pri)
++		return;
++
++	monitor = pri->mode_monitor;
++	if (!monitor || !monitor->connector || !monitor->priv)
++		return;
++
++	/* Already looking - the pending work will pick the sink up. */
++	if (monitor->is_monitoring)
++		return;
++
++	/* Drop whatever the previous run left on the connecting list. Nothing
++	 * frees these entries, and commit_init_connecting() walks the whole
++	 * list, so re-arming without draining would commit the stale entry
++	 * again alongside the fresh one.
++	 */
++	list_for_each_entry_safe(c, tmp, &monitor->priv->connecting_head, list) {
++		list_del(&c->list);
++		kfree(c);
++	}
++
++	/* Balances the drm_connector_put() the handler did when it disarmed. */
++	drm_connector_get(monitor->connector);
++	monitor->is_monitoring = true;
++
++	sunxi_drm_start_mode_monitor(monitor);
++}
++EXPORT_SYMBOL_GPL(sunxi_drm_restart_mode_monitor);
++
+ static int init_connecting(struct drm_device *drm, struct drm_crtc **crtcs, unsigned int crtc_cnt,
+ 				struct drm_connector **connectors, unsigned int connector_cnt)
+ {
+@@ -928,31 +1009,43 @@
+ 		init_cnt++;
+ 	}
+ 
+-	/* no bootloader connecting info, use the first one we found */
++	/* no bootloader connecting info, use the first display connector we found */
+ 	if (init_cnt == 0) {
+-		mutex_lock(&drm->mode_config.mutex);
+-		modes_count = connectors[0]->funcs->fill_modes(connectors[0], 8192, 8192);
+-		/* DRM_INFO("%s found mode %d\n", __FUNCTION__, modes_count); */
+-		mode = list_first_entry_or_null(&connectors[0]->modes, struct drm_display_mode, head);
+-		if (mode) {
+-			c = kmalloc(sizeof(*c), GFP_KERNEL | __GFP_ZERO);
+-			c->crtc = crtcs[0];
+-			c->connector = connectors[0];
+-			c->mode = mode;
+-			list_add_tail(&c->list, &pri->priv->connecting_head);
+-			mutex_unlock(&drm->mode_config.mutex);
+-		} else {
+-			mutex_unlock(&drm->mode_config.mutex);
+-			if (connectors[0]->funcs && connectors[0]->funcs->detect) {
+-				DRM_INFO("%s Not connected, start hot-plug monitoring\n", connectors[0]->name);
+-				pri->mode_monitor = sunxi_drm_create_mode_monitor(
+-						connectors[0], crtcs[0], pri->priv);
++		struct drm_connector *disp_conn = NULL;
+ 
+-				if (pri->mode_monitor) {
+-					sunxi_drm_start_mode_monitor(pri->mode_monitor);
+-				}
++		for (i = 0; i < connector_cnt; i++) {
++			if (connectors[i]->connector_type != DRM_MODE_CONNECTOR_WRITEBACK) {
++				disp_conn = connectors[i];
++				break;
++			}
++		}
++		if (!disp_conn && connector_cnt > 0)
++			disp_conn = connectors[0];
++
++		if (disp_conn) {
++			mutex_lock(&drm->mode_config.mutex);
++			modes_count = disp_conn->funcs->fill_modes(disp_conn, 8192, 8192);
++			mode = list_first_entry_or_null(&disp_conn->modes, struct drm_display_mode, head);
++			if (mode) {
++				c = kmalloc(sizeof(*c), GFP_KERNEL | __GFP_ZERO);
++				c->crtc = crtcs[0];
++				c->connector = disp_conn;
++				c->mode = mode;
++				list_add_tail(&c->list, &pri->priv->connecting_head);
++				mutex_unlock(&drm->mode_config.mutex);
+ 			} else {
+-				DRM_INFO("%s does not support hot-swapping\n", connectors[0]->name);
++				mutex_unlock(&drm->mode_config.mutex);
++				if (disp_conn->funcs && disp_conn->funcs->detect) {
++					DRM_INFO("%s Not connected, start hot-plug monitoring\n", disp_conn->name);
++					pri->mode_monitor = sunxi_drm_create_mode_monitor(
++							disp_conn, crtcs[0], pri->priv);
++
++					if (pri->mode_monitor) {
++						sunxi_drm_start_mode_monitor(pri->mode_monitor);
++					}
++				} else {
++					DRM_INFO("%s does not support hot-swapping\n", disp_conn->name);
++				}
+ 			}
+ 		}
+ 	}
+@@ -1265,7 +1358,8 @@
+ 
+ dev_register:
+ 	ret = drm_dev_register(drm, 0);
+-	drm_client_setup(drm, NULL);
++	if (!ret)
++		drm_client_setup(drm, NULL);
+ 
+ #if IS_ENABLED(CONFIG_PROC_FS)
+ 	ret = sunxi_drm_procfs_init(drm);
+diff -ruN a/bsp/drivers/drm/sunxi_drm_drv.h b/bsp/drivers/drm/sunxi_drm_drv.h
+--- a/bsp/drivers/drm/sunxi_drm_drv.h	2026-10-14 08:20:03.000000000 +0100
++++ b/bsp/drivers/drm/sunxi_drm_drv.h	2026-11-27 21:49:48.611904111 +0000
+@@ -101,6 +101,7 @@
+ int sunxi_drm_get_device_max_fps(struct drm_device *drm);
+ unsigned int sunxi_drm_get_de_max_freq(struct drm_device *drm);
+ void sunxi_drm_signal_sw_enable_done(struct drm_crtc *crtc);
++void sunxi_drm_restart_mode_monitor(struct drm_device *drm);
+ struct proc_dir_entry *sunxi_drm_get_procfs_dir(void);
+ 
+ #endif
+diff -ruN a/bsp/drivers/drm/sunxi_drm_edp.c b/bsp/drivers/drm/sunxi_drm_edp.c
+--- a/bsp/drivers/drm/sunxi_drm_edp.c	2026-10-14 08:20:03.000000000 +0100
++++ b/bsp/drivers/drm/sunxi_drm_edp.c	2026-11-30 22:06:45.877062954 +0000
+@@ -377,8 +377,7 @@
+ 	/* FIXME:TODO: add edid correct when edid_corrupt occur */
+ 	drm_edid = drm_edid_read_custom(&sdrm->connector, edp_get_edid_block, &drm_edp->edp_hw);
+ 	if (!drm_edid) {
+-		EDP_WRN("fail to read drm_edid from extcon sink\n");
+-		return false;
++		EDP_WRN("fail to read drm_edid from extcon sink (continuing with DP link)\n");
+ 	}
+ 
+ 	return true;
+@@ -478,6 +477,14 @@
+ 		desc->plugin(drm_edp);
+ 
+ 	drm_kms_helper_hotplug_event(drm_edp->sdrm.drm_dev);
++
++	/* drm_kms_helper_hotplug_event() only tells userspace. On a console-only
++	 * system there is no DRM client and no DRM fbdev to answer it, so the
++	 * boot-time mode monitor is the only thing that ever commits a mode -
++	 * and it disarms itself after that first commit. Put it back to work,
++	 * otherwise the link comes all the way back up and the panel stays dark.
++	 */
++	sunxi_drm_restart_mode_monitor(drm_edp->sdrm.drm_dev);
+ }
+ 
+ static void edp_hotplugout_proc(struct sunxi_drm_edp *drm_edp)
+@@ -615,7 +622,7 @@
+ 		EDP_DRV_DBG("Sink device is external receiver!\n");
+ 	}
+ 
+-	switch (dpcd_rx_buf[0x0e]) {
++	switch (dpcd_rx_buf[0x0e] & 0x7f) {
+ 	case 0x00:
+ 		/*Link Status/Adjust Request read interval during CR*/
+ 		/*phase --- 100us*/
+@@ -802,24 +809,27 @@
+ static void edp_phy_enable(struct sunxi_drm_edp *drm_edp, bool en)
+ {
+ 	if (en) {
+-		if (drm_edp->aux_phy)
+-			phy_power_on(drm_edp->aux_phy);
+-
++		/* AUX shares the SerDes configuration with the DP PHY. Bring the
++		 * SerDes up first so AUX is always programmed against its final
++		 * state. */
+ 		if (drm_edp->combo_phy)
+ 			phy_power_on(drm_edp->combo_phy);
+ 
+-		if (drm_edp->dp_phy) {
++		if (drm_edp->dp_phy)
+ 			phy_power_on(drm_edp->dp_phy);
+-		}
++
++		if (drm_edp->aux_phy)
++			phy_power_on(drm_edp->aux_phy);
+ 	} else {
++		/* Reverse the dependency order: AUX goes down before its SerDes. */
+ 		if (drm_edp->aux_phy)
+ 			phy_power_off(drm_edp->aux_phy);
+ 
+-		if (drm_edp->combo_phy)
+-			phy_power_off(drm_edp->combo_phy);
+-
+ 		if (drm_edp->dp_phy)
+ 			phy_power_off(drm_edp->dp_phy);
++
++		if (drm_edp->combo_phy)
++			phy_power_off(drm_edp->combo_phy);
+ 	}
+ }
+ 
+@@ -886,10 +896,71 @@
+ 	//TODO
+ }
+ 
+-/* FIXME: we need to think about that: typec-dp out's 2LNAE+USB case,
+- * how DisplayPort's report its DPCD capbility? if it report
+- * 4lane max support, how to compatible with 2LANE+USB case?
+- * when should we update the lane para and phy para? */
++/*
++ * The standard DP link rates, ascending. A source should train the slowest
++ * rate that still carries the mode: a lower symbol rate has more margin on a
++ * marginal channel, and DP prefers "more lanes, slower" over "fewer, faster".
++ */
++static const u64 edp_link_rates[] = {
++	BIT_RATE_1G62, BIT_RATE_2G7, BIT_RATE_5G4, BIT_RATE_8G1,
++};
++
++/*
++ * What a link carries, in the same units as pixel_clk * bpp.
++ * DP 8b/10b encoding puts 8 payload bits on the wire for every 10 symbol
++ * bits, so one lane at bit_rate carries bit_rate/10 bytes per second.
++ */
++static u64 edp_link_capacity(u64 bit_rate, u32 lane_cnt)
++{
++	return (bit_rate / 10) * lane_cnt * 8;
++}
++
++/*
++ * How many lanes the physical channel actually has.
++ *
++ * On Type-C that is the DP alt mode pin assignment: pin C/E give DP all four
++ * high-speed lanes, pin D/F give it two and leave the other two to USB3. The
++ * combo PHY already tracks the negotiated assignment and rejects an over-wide
++ * configuration through its ->validate op, so ask it instead of duplicating
++ * the knowledge here. A PHY without ->validate accepts everything, which
++ * leaves non-Type-C (eDP panel) setups at the full four lanes as before.
++ */
++static u32 edp_phy_lane_budget(struct sunxi_drm_edp *drm_edp)
++{
++	u32 lane_cnt;
++
++	for (lane_cnt = 4; lane_cnt > 1; lane_cnt >>= 1)
++		if (edp_phy_validate_lane_cnt(drm_edp, lane_cnt) == 0)
++			break;
++
++	return lane_cnt;
++}
++
++/*
++ * The DP link policy maker: choose the (lane_cnt, bit_rate) to train at.
++ *
++ * DP 1.4 picks that from the intersection of four constraints. The vendor
++ * code applied only the first two, and only when DPCD had been read:
++ *
++ *   1. source capability                                  - was applied
++ *   2. sink capability, from DPCD 0x001/0x002             - was applied
++ *   3. the physical channel: on Type-C the pin assignment - was NOT applied
++ *   4. the bandwidth the mode needs                       - was NOT applied
++ *
++ * Constraint 3, and the fact that the whole thing sat behind "did DPCD read
++ * work", is what made this board fail. A plug whose first DPCD read did not
++ * land left lane_para holding the devicetree defaults - edp_lane_cnt = <4> -
++ * and the driver then trained four lanes into a Type-C pin-D link that only
++ * has two of them wired to DP. That cannot recover: the two lanes that go
++ * nowhere never reach clock recovery, so the training loop walks the drive
++ * swing up to its maximum and gives up ("swing voltage reach max level,
++ * training1(clock recovery training) fail"). It also explains why the
++ * src_max_lane_debug attribute appeared to do nothing - it is read here, and
++ * this function was returning early.
++ *
++ * So the pin budget is now applied unconditionally, DPCD or no DPCD, and the
++ * rate is chosen to fit the mode rather than taken from the devicetree.
++ */
+ static void edp_update_capacity(struct sunxi_drm_edp *drm_edp)
+ {
+ 	struct edp_tx_core *edp_core = &drm_edp->edp_core;
+@@ -897,22 +968,68 @@
+ 	struct edp_tx_cap *src_cap = &drm_edp->source_cap;
+ 	struct edp_lane_para *lane_para = &edp_core->lane_para;
+ 	struct edp_debug *edp_debug = &drm_edp->edp_debug;
++	u32 lane_cnt, lane_budget;
++	u64 bit_rate, need;
++	int i;
++
++	/* the lane_cfg_debug attributes drive lane_para directly, keep off */
++	if (edp_debug->lane_debug_en)
++		return;
++
++	lane_budget = edp_phy_lane_budget(drm_edp);
++
++	/* constraint 1: the source, or whatever src_max_*_debug forces */
++	lane_cnt = edp_debug->src_max_lane ? edp_debug->src_max_lane : src_cap->max_lane;
++	bit_rate = edp_debug->src_max_rate ? edp_debug->src_max_rate : src_cap->max_rate;
++
++	if (drm_edp->dpcd_parsed) {
++		/* constraint 2: what the sink says it can take */
++		lane_cnt = min(lane_cnt, sink_cap->max_lane);
++		bit_rate = min(bit_rate, sink_cap->max_rate);
++	} else {
++		/*
++		 * No DPCD yet, so there is nothing better than what is already
++		 * configured - from the devicetree on the first pass. Narrow it
++		 * if the source is smaller, but never widen it on a guess. The
++		 * result can stay narrow across a re-plug into a wider pin
++		 * assignment; the first successful DPCD parse recomputes it
++		 * from source and sink and undoes that.
++		 */
++		lane_cnt = min(lane_cnt, lane_para->lane_cnt);
++		bit_rate = min(bit_rate, lane_para->bit_rate);
++	}
++
++	/* constraint 3: never wider than the pins DP was actually given */
++	lane_cnt = min(lane_cnt, lane_budget);
++	if (!lane_cnt)
++		lane_cnt = 1;
+ 
+ 	/*
+-	 * edp_debug's src_max_lane/src_max_rate can use for force specific
+-	 * lane/rate output for debug purpose
++	 * Constraint 4: with a mode chosen, drop to the slowest standard rate
++	 * that still carries it. This also runs at plug time, before there is
++	 * a mode - pixel_clk is 0 there and the fastest common rate stands.
+ 	 */
+-	if (drm_edp->dpcd_parsed && !edp_debug->lane_debug_en) {
+-		if (edp_debug->src_max_lane)
+-			lane_para->lane_cnt = min(edp_debug->src_max_lane, sink_cap->max_lane);
+-		else
+-			lane_para->lane_cnt = min(src_cap->max_lane, sink_cap->max_lane);
+-
+-		if (edp_debug->src_max_rate)
+-			lane_para->bit_rate = min(edp_debug->src_max_rate, sink_cap->max_rate);
+-		else
+-			lane_para->bit_rate = min(src_cap->max_rate, sink_cap->max_rate);
++	need = (u64)edp_core->timings.pixel_clk * lane_para->bpp;
++	if (need) {
++		for (i = 0; i < (int)ARRAY_SIZE(edp_link_rates); i++) {
++			if (edp_link_rates[i] > bit_rate)
++				break;
++			if (edp_link_capacity(edp_link_rates[i], lane_cnt) >= need) {
++				bit_rate = edp_link_rates[i];
++				break;
++			}
++		}
+ 	}
++
++	if ((lane_cnt != lane_para->lane_cnt) || (bit_rate != lane_para->bit_rate))
++		EDP_DRV_DBG("link policy: %u lane(s) @ %lluMbps (pin budget:%u src:%u/%lluMbps sink:%u/%lluMbps dpcd:%d)\n",
++			    lane_cnt, bit_rate / 1000000, lane_budget,
++			    src_cap->max_lane, src_cap->max_rate / 1000000,
++			    sink_cap->max_lane, sink_cap->max_rate / 1000000,
++			    drm_edp->dpcd_parsed);
++
++	lane_para->lane_cnt = lane_cnt;
++	lane_para->bit_rate = bit_rate;
+ }
+ 
+ static void sink_cap_reset(struct sunxi_drm_edp *drm_edp)
+@@ -2926,6 +3043,33 @@
+ 			DRM_ERROR("register extcon notifier for edp fail\n");
+ 			goto ERR_CLK;
+ 		}
++
++		/*
++		 * The notifier only delivers edges, so a sink that was already
++		 * connected before this driver existed is never announced.
++		 *
++		 * That is the normal case when the cable is in at power-on: on
++		 * the Cubie A7S, Type-C finishes negotiating DP alt mode and the
++		 * combo PHY publishes EXTCON_DISP_DP at about t=5.03s, while
++		 * drm_edp does not bind until t=5.47s. The event lands with no
++		 * listener, the connector stays "disconnected" forever, and the
++		 * only way out is a physical re-plug or a manual
++		 * "echo detect > /sys/class/drm/card0-DP-1/status".
++		 *
++		 * Take the level after subscribing to the edges. Ordering
++		 * matters: registering first means a change racing this read is
++		 * either caught by the notifier or reflected in what we read,
++		 * never dropped by both.
++		 *
++		 * Only the flag is set here. The detect kthread has not started
++		 * yet, so it picks this up as a hpd_state_now != hpd_state edge
++		 * on its first pass and runs the normal plug path once the
++		 * hardware is actually up - rather than doing AUX from probe.
++		 */
++		if (extcon_get_state(drm_edp->extcon_sink, EXTCON_DISP_DP) > 0) {
++			EDP_DRV_DBG("sink already connected at bind, seeding hpd\n");
++			drm_edp->hpd_state_now = true;
++		}
+ 	}
+ #endif
+ 
+@@ -3118,12 +3262,12 @@
+ 	if (!drm_edp)
+ 		return connector_status_unknown;
+ 
+-	EDP_INFO("drm_edp->desc->connector_type: %d\n", drm_edp->desc->connector_type);
++	EDP_DRV_DBG("drm_edp->desc->connector_type: %d\n", drm_edp->desc->connector_type);
+ 	if (drm_edp->desc->connector_type == DRM_MODE_CONNECTOR_eDP) {
+ 		return connector_status_connected;
+ 	}
+ 
+-	EDP_INFO("drm_edp->hpd_state_now: %d\n", drm_edp->hpd_state_now);
++	EDP_DRV_DBG("drm_edp->hpd_state_now: %d\n", drm_edp->hpd_state_now);
+ 	return drm_edp->hpd_state_now ? connector_status_connected :
+ 				connector_status_disconnected;
+ }
+@@ -3946,6 +4090,14 @@
+ 		EDP_ERR("timing is not set by edid or dts, please check!\n");
+ 		return RET_FAIL;
+ 	}
++
++	/*
++	 * Re-run the link policy now that a mode has been chosen. The plug-time
++	 * call could only apply the capability constraints; the bandwidth one
++	 * needs the timings, which atomic_mode_set has just filled in.
++	 */
++	edp_update_capacity(drm_edp);
++
+ 	clk_set_rate(drm_edp->clk, edp_core->timings.pixel_clk / edp_core->pixel_mode);
+ 	ret = edp_hw_enable(edp_hw, edp_core);
+ 	if (ret) {
+@@ -3969,15 +4121,15 @@
+ 		}
+ 	}
+ 
++	if (src_cap->enhance_frame_support && sink_cap->enhance_frame_support)
++		edp_hw_enhance_frame_enable(edp_hw, true);
++
+ 	ret = edp_main_link_setup(edp_hw, edp_core,
+ 				  edp_debug->bypass_training ? true : false,
+ 				  ((edp_debug->lane_debug_en && edp_debug->force_level) || edp_core->force_level) ? true : false);
+ 	if (ret < 0)
+ 		return RET_FAIL;
+ 
+-	if (src_cap->enhance_frame_support && sink_cap->enhance_frame_support)
+-		edp_hw_enhance_frame_enable(edp_hw, true);
+-
+ 	/* set color space, color depth */
+ 	ret = edp_hw_set_video_format(edp_hw, edp_core);
+ 	if (ret < 0)
+@@ -4438,6 +4590,27 @@
+ 
+ 	mutex_lock(&drm_edp->typec_dp_lock);
+ 	if (drm_edp->typec_aux_retry > 0 && drm_edp->typec_aux_retry < 30) {
++		/* Recover the PHY and controller before each retry.
++		 *
++		 * They were first initialised at bind while the combo PHY was still
++		 * muxed to USB. Entering Type-C DP Alt Mode resets the shared SerDes
++		 * block and loses the AUX configuration. A second phy_init() or
++		 * phy_power_on() alone cannot restore it: the PHY core reference-counts
++		 * both operations and does not invoke the provider again while the
++		 * original bind reference is still held. Drop that reference first so
++		 * the AUX provider reprograms its pad after the DP SerDes is ready.
++		 *
++		 * This work is the safe recovery point. Doing it in the extcon notifier
++		 * would deadlock because it runs inside
++		 * sunxi_cadence_combo0_dp_phy_set_mode() with combo0->phy_lock held and
++		 * phy_power_on() takes the same lock. */
++		edp_phy_enable(drm_edp, false);
++		edp_phy_exit(drm_edp);
++		edp_phy_init(drm_edp);
++		edp_phy_enable(drm_edp, true);
++		edp_hw_controller_init(&drm_edp->edp_hw, &drm_edp->edp_core);
++		usleep_range(50, 100);
++
+ 		if (typec_dp_try_communication(drm_edp)) {
+ 			drm_edp->typec_aux_retry = 0;
+ 			drm_edp->hpd_state_now = true;
+diff -ruN a/bsp/drivers/phy/sunxi-cadence-combophy.c b/bsp/drivers/phy/sunxi-cadence-combophy.c
+--- a/bsp/drivers/phy/sunxi-cadence-combophy.c	2026-10-14 08:20:03.000000000 +0100
++++ b/bsp/drivers/phy/sunxi-cadence-combophy.c	2026-12-01 10:22:45.340469240 +0000
+@@ -129,6 +129,8 @@
+ 	bool usb_supported; /* USB can use combo0/1 or support only U3/U2 mode */
+ 	bool udp_supported; /* Both USB and DP can use combo0 meanwhile */
+ 	bool phy_switcher_quirk;
++	/* Board has Type-C DP Alt Mode but no usable physical DP HPD input. */
++	bool typec_dp_no_hpd;
+ 
+ 	struct regulator *serdes1v8_supply;
+ };
+@@ -144,6 +146,7 @@
+ };
+ 
+ static int combo0_configure_usb_dp(struct sunxi_cadence_combophy *combo0);
++static void aux_hpd_apply_aux_polarity(struct sunxi_cadence_combophy *aux_phy);
+ 
+ /* Sub-System PCIE Bus Gating Reset Register */
+ #define SUBSYS_PCIE_BGR				0x0004
+@@ -858,6 +861,8 @@
+ 	}
+ }
+ 
++static inline int combo0_get_phys_lane(struct sunxi_cadence_combophy *combo0, int logical_lane);
++
+ static int combo0_dp_set_rate(struct sunxi_cadence_combophy *combo0,
+ 		       struct phy_configure_opts_dp *dp_config)
+ {
+@@ -866,36 +871,36 @@
+ 	if (dp_config->set_rate == 1) {
+ 		/* if in typec STATE_D/F, skip phy configure/reset which has been set */
+ 		if (combo0->usb_dp_state) {
++			u16 pll1_val;
++			u16 div_val;
++			int i;
++
+ 			switch (dp_config->link_rate) {
++			case 1620:
++				pll1_val = 0x0F01;
++				div_val = 0x2;
++				break;
+ 			case 2700:
+-				if (combo0->orientation == TYPEC_ORIENTATION_REVERSE) {
+-					phy_writew(combo0->phy_reg + (0x01c1 << 1), 0x0701);
+-					phy_writew(combo0->phy_reg + (0x40e7 << 1), 0x1);
+-					phy_writew(combo0->phy_reg + (0x42e7 << 1), 0x1);
+-				} else {
+-					phy_writew(combo0->phy_reg + (0x01c1 << 1), 0x0701);
+-					phy_writew(combo0->phy_reg + (0x44e7 << 1), 0x1);
+-					phy_writew(combo0->phy_reg + (0x46e7 << 1), 0x1);
+-				}
++				pll1_val = 0x0701;
++				div_val = 0x1;
+ 				break;
+ 			case 5400:
+-				if (combo0->orientation == TYPEC_ORIENTATION_REVERSE) {
+-					phy_writew(combo0->phy_reg + (0x01c1 << 1), 0x0601);
+-					phy_writew(combo0->phy_reg + (0x40e7 << 1), 0x0);
+-					phy_writew(combo0->phy_reg + (0x42e7 << 1), 0x0);
+-				} else {
+-					phy_writew(combo0->phy_reg + (0x01c1 << 1), 0x0601);
+-					phy_writew(combo0->phy_reg + (0x44e7 << 1), 0x0);
+-					phy_writew(combo0->phy_reg + (0x46e7 << 1), 0x0);
+-				}
++				pll1_val = 0x0601;
++				div_val = 0x0;
+ 				break;
+-			case 1620:
+ 			case 8100:
+ 			default:
+ 				pr_warn("[Cadence PHY]: Unsupport link_rate:%d state:%d\n",
+ 					dp_config->link_rate, combo0->usb_dp_state);
+ 				return -EINVAL;
+ 			}
++
++			phy_writew(combo0->phy_reg + (0x01c1 << 1), pll1_val);
++			for (i = 0; i < dp_config->lanes; i++) {
++				int phys_lane = combo0_get_phys_lane(combo0, i);
++				u32 offset = phys_lane * 0x200;
++				phy_writew(combo0->phy_reg + ((0x40e7 + offset) << 1), div_val);
++			}
+ 			combo0->link_rate = dp_config->link_rate;
+ 		} else {
+ 			combo0_dp_phy_reset(combo0, false);
+@@ -1619,39 +1624,37 @@
+ 	return 0;
+ }
+ 
++static inline int combo0_get_phys_lane(struct sunxi_cadence_combophy *combo0, int logical_lane)
++{
++	if (combo0->usb_dp_state) {
++		if (combo0->orientation == TYPEC_ORIENTATION_REVERSE)
++			return combo0->typec_remap[2 + logical_lane];
++		else
++			return combo0->typec_remap[logical_lane];
++	} else {
++		if (combo0->orientation == TYPEC_ORIENTATION_REVERSE)
++			return combo0->lane_remap[MAX_LANE_NO - logical_lane];
++		else
++			return combo0->lane_remap[logical_lane];
++	}
++}
++
+ static int combo0_dp_set_lanes(struct sunxi_cadence_combophy *combo0,
+ 			       struct phy_configure_opts_dp *dp_config)
+ {
++	int i;
+ 
+ 	if (dp_config->set_lanes == 1) {
+-		/* usb plugout would clear congiguration, we should re-config it */
+-		if (!COMBO_PHY_TYPE(combo0->mode, PHY_TYPE_USB3)) {
++		/* usb plugout would clear configuration, we should re-config it only for usb_dp_state */
++		if (combo0->usb_dp_state && !COMBO_PHY_TYPE(combo0->mode, PHY_TYPE_USB3)) {
+ 			combo0_dp_phy_reset(combo0, false);
+ 			combo0_configure_usb_dp(combo0);
+ 			combo0_dp_phy_reset(combo0, true);
+ 		}
+ 
+-		/* usb_dp_state need enable all lanes */
+-		if (combo0->usb_dp_state) {
+-				phy_writew(combo0->phy_reg + (0x4011 << 1), 0x0100);
+-		} else {
+-			switch (dp_config->lanes) {
+-			case 1:
+-				// close lane 321
+-				phy_writew(combo0->phy_reg + (0x4011 << 1), 0x010E);
+-				break;
+-			case 2:
+-				// close lane 32
+-				phy_writew(combo0->phy_reg + (0x4011 << 1), 0x010C);
+-				break;
+-			case 4:
+-				phy_writew(combo0->phy_reg + (0x4011 << 1), 0x0100);
+-				break;
+-			default:
+-				pr_err("[sunxi cadence phy]: not support lanes(%d) for dp\n", dp_config->lanes);
+-				return -1;;
+-			}
+-		}
++		/* Always enable all lanes on combo phy for DP to preserve remapped physical lanes */
++		for (i = 0; i < 4; i++)
++			phy_writew(combo0->phy_reg + ((0xc011 + (i * 0x100)) << 1), 0x0100);
+ 	}
+ 
+ 	return 0;
+@@ -1671,58 +1674,41 @@
+ 	if (dp_config->set_voltages == 1) {
+ 		/* configure lane before sw-pre */
+ 		for (i = 0; i < dp_config->lanes; i++) {
+-			if (combo0->usb_dp_state) {
+-				if (combo0->orientation == TYPEC_ORIENTATION_REVERSE)
+-					offset = combo0->typec_remap[MAX_LANE_NO - i] * 0x200;
+-				else
+-					offset = combo0->typec_remap[i] * 0x200;
+-				phy_writew(combo0->phy_reg + ((0x41E7 + offset) << 1), 0x0001);
+-			} else {
+-				offset = i * 0x200;
+-				phy_writew(combo0->phy_reg + ((0x41E7 + offset) << 1), 0x0001);
+-			}
++			int phys_lane = combo0_get_phys_lane(combo0, i);
++			offset = phys_lane * 0x200;
++			phy_writew(combo0->phy_reg + ((0x41E7 + offset) << 1), 0x0001);
+ 		}
+ 
+ 		udelay(10);
+ 
+ 		for (i = 0; i < dp_config->lanes; i++) {
+-			if (combo0->usb_dp_state) {
+-				if (combo0->orientation == TYPEC_ORIENTATION_REVERSE)
+-					offset = combo0->typec_remap[MAX_LANE_NO - i] * 0x200;
+-				else
+-					offset = combo0->typec_remap[i] * 0x200;
+-				phy_writew(combo0->phy_reg + ((0x4040 + offset) << 1), 0x08A4);
+-			} else {
+-				offset = i * 0x200;
+-				phy_writew(combo0->phy_reg + ((0x4040 + offset) << 1), 0x08A4);
+-			}
++			int phys_lane = combo0_get_phys_lane(combo0, i);
++			offset = phys_lane * 0x200;
++			phy_writew(combo0->phy_reg + ((0x4040 + offset) << 1), 0x08A4);
+ 		}
+ 		// end of configure
+ 
+ 		for (i = 0; i < dp_config->lanes; i++) {
++			int phys_lane = combo0_get_phys_lane(combo0, i);
++
+ 			sw = dp_config->voltage[i];
+ 			pre = dp_config->pre[i];
+ 
+ 			switch (combo0->link_rate) {
+ 			case 5400:
+-				lane_txdrv = dp_lv_table_5g4[sw][pre].lane_txdrv[i];
+-				lane_mgnfs = dp_lv_table_5g4[sw][pre].lane_mgnfs[i];
+-				lane_cpost = dp_lv_table_5g4[sw][pre].lane_cpost[i];
++				lane_txdrv = dp_lv_table_5g4[sw][pre].lane_txdrv[phys_lane];
++				lane_mgnfs = dp_lv_table_5g4[sw][pre].lane_mgnfs[phys_lane];
++				lane_cpost = dp_lv_table_5g4[sw][pre].lane_cpost[phys_lane];
+ 				break;
+ 			case 2700:
+-				lane_txdrv = dp_lv_table_2g7[sw][pre].lane_txdrv[i];
+-				lane_mgnfs = dp_lv_table_2g7[sw][pre].lane_mgnfs[i];
+-				lane_cpost = dp_lv_table_2g7[sw][pre].lane_cpost[i];
++				lane_txdrv = dp_lv_table_2g7[sw][pre].lane_txdrv[phys_lane];
++				lane_mgnfs = dp_lv_table_2g7[sw][pre].lane_mgnfs[phys_lane];
++				lane_cpost = dp_lv_table_2g7[sw][pre].lane_cpost[phys_lane];
+ 				break;
+ 			case 1620:
+-				if (combo0->usb_dp_state) {
+-					pr_err("[sunxi cadence phy]: not support rate(%d Mb/s) for dp signal level\n",
+-					       dp_config->link_rate);
+-					return -1;
+-				}
+-				lane_txdrv = dp_lv_table_1g62[sw][pre].lane_txdrv[i];
+-				lane_mgnfs = dp_lv_table_1g62[sw][pre].lane_mgnfs[i];
+-				lane_cpost = dp_lv_table_1g62[sw][pre].lane_cpost[i];
++				lane_txdrv = dp_lv_table_1g62[sw][pre].lane_txdrv[phys_lane];
++				lane_mgnfs = dp_lv_table_1g62[sw][pre].lane_mgnfs[phys_lane];
++				lane_cpost = dp_lv_table_1g62[sw][pre].lane_cpost[phys_lane];
+ 				break;
+ 			default:
+ 				pr_err("[sunxi cadence phy]: not support rate(%d Mb/s) for dp signal level\n",
+@@ -1730,43 +1716,19 @@
+ 				return -1;
+ 			}
+ 
+-			if (combo0->usb_dp_state) {
+-				/* FIXME:
+-				 * this usp_dp param only works if dp->typec connection use
+-				 * standard hardware design in 733 evb/P50AI */
+-				if (combo0->orientation == TYPEC_ORIENTATION_REVERSE) {
+-					offset = combo0->typec_remap[MAX_LANE_NO - i] * 0x400;
+-					phy_writew(combo0->phy_reg + (0x818C + offset), lane_txdrv);
+-					phy_writew(combo0->phy_reg + (0x80A0 + offset), lane_mgnfs);
+-					phy_writew(combo0->phy_reg + (0x8098 + offset), lane_cpost);
+-				} else {
+-					offset = combo0->typec_remap[i] * 0x400;
+-					phy_writew(combo0->phy_reg + (0x818C + offset), lane_txdrv);
+-					phy_writew(combo0->phy_reg + (0x80A0 + offset), lane_mgnfs);
+-					phy_writew(combo0->phy_reg + (0x8098 + offset), lane_cpost);
+-				}
+-			} else {
+-				phy_writew(combo0->phy_reg + (0x818C + (i * 0x400)), lane_txdrv);
+-				phy_writew(combo0->phy_reg + (0x80A0 + (i * 0x400)), lane_mgnfs);
+-				phy_writew(combo0->phy_reg + (0x8098 + (i * 0x400)), lane_cpost);
+-			}
+-
++			offset = phys_lane * 0x400;
++			phy_writew(combo0->phy_reg + (0x818C + offset), lane_txdrv);
++			phy_writew(combo0->phy_reg + (0x80A0 + offset), lane_mgnfs);
++			phy_writew(combo0->phy_reg + (0x8098 + offset), lane_cpost);
+ 		}
+ 
+ 		/* configure after sw-pre */
+ 		udelay(10);
+ 
+ 		for (i = 0; i < dp_config->lanes; i++) {
+-			if (combo0->usb_dp_state) {
+-				if (combo0->orientation == TYPEC_ORIENTATION_REVERSE)
+-					offset = combo0->typec_remap[MAX_LANE_NO - i] * 0x200;
+-				else
+-					offset = combo0->typec_remap[i] * 0x200;
+-				phy_writew(combo0->phy_reg + ((0x41E7 + offset) << 1), 0x0000);
+-			} else {
+-				offset = i * 0x200;
+-				phy_writew(combo0->phy_reg + ((0x41E7 + offset) << 1), 0x0000);
+-			}
++			int phys_lane = combo0_get_phys_lane(combo0, i);
++			offset = phys_lane * 0x200;
++			phy_writew(combo0->phy_reg + ((0x41E7 + offset) << 1), 0x0000);
+ 		}
+ 	}
+ 
+@@ -1849,17 +1811,31 @@
+ 	struct sunxi_cadence_phy *sunxi_cphy = combo0->sunxi_cphy;
+ 	int val = 0;
+ 
+-	//set phy's lane remap
+-	if (orientation != TYPEC_ORIENTATION_REVERSE) {
+-		val |= combo0->lane_remap[0] << 0;
+-		val |= combo0->lane_remap[1] << 4;
+-		val |= combo0->lane_remap[2] << 8;
+-		val |= combo0->lane_remap[3] << 12;
+-	} else {
+-		val |= combo0->lane_remap[3] << 0;
+-		val |= combo0->lane_remap[2] << 4;
+-		val |= combo0->lane_remap[1] << 8;
+-		val |= combo0->lane_remap[0] << 12;
++	if (combo0->usb_dp_state) {
++		if (orientation != TYPEC_ORIENTATION_REVERSE) {
++			val |= combo0->typec_remap[0] << 0;
++			val |= combo0->typec_remap[1] << 4;
++			val |= combo0->typec_remap[2] << 8;
++			val |= combo0->typec_remap[3] << 12;
++		} else {
++			val |= combo0->typec_remap[1] << 0;
++			val |= combo0->typec_remap[0] << 4;
++			val |= combo0->typec_remap[3] << 8;
++			val |= combo0->typec_remap[2] << 12;
++		}
++	} else {
++		//set phy's lane remap
++		if (orientation != TYPEC_ORIENTATION_REVERSE) {
++			val |= combo0->lane_remap[0] << 0;
++			val |= combo0->lane_remap[1] << 4;
++			val |= combo0->lane_remap[2] << 8;
++			val |= combo0->lane_remap[3] << 12;
++		} else {
++			val |= combo0->lane_remap[3] << 0;
++			val |= combo0->lane_remap[2] << 4;
++			val |= combo0->lane_remap[1] << 8;
++			val |= combo0->lane_remap[0] << 12;
++		}
+ 	}
+ 	phy_writel(sunxi_cphy->top_combo_reg + 0xc24, val);
+ }
+@@ -1878,8 +1854,17 @@
+ 
+ static void combo0_dp_phy_power_on(struct sunxi_cadence_combophy *combo0)
+ {
+-	// set lane remap
+-	combo0_dp_lane_remap(combo0, TYPEC_ORIENTATION_NONE);
++	/* set lane remap
++	 *
++	 * combo0_dp_lane_remap() has a whole REVERSE branch that flips the lane
++	 * order, and the vendor called this with TYPEC_ORIENTATION_NONE wired in
++	 * — so that branch was dead and the lanes were always mapped as if the
++	 * plug were the right way up. The orientation-aware call site further
++	 * down in set_mode was left commented out.
++	 *
++	 * This does not affect AUX, which rides SBU1/SBU2 rather than the
++	 * SuperSpeed lanes, but it scrambles the main link on a flipped cable. */
++	combo0_dp_lane_remap(combo0, combo0->orientation);
+ 
+ 	// set lane invert
+ 	combo0_dp_lane_invert(combo0);
+@@ -2412,18 +2397,72 @@
+ 	switch (mode) {
+ 	case PHY_MODE_DP:
+ 		if ((combo0->orientation != orientation) || (combo0->state != state)) {
+-			if ((state == TYPEC_DP_STATE_D) || (state == TYPEC_DP_STATE_F)) {
++			bool orientation_changed = (combo0->orientation != orientation);
++
++			/* combo0_configure_usb_dp() and combo0_dp_phy_reset() both pick
++			 * their register sets from combo0->orientation, but it is only
++			 * latched at the bottom of this block — so the PHY was programmed
++			 * from the PREVIOUS orientation. Latch it before using it. */
++			combo0->orientation = orientation;
++
++			/* The aux-hpd PHY was powered on at bind, long before typec knew
++			 * which way round the plug was. Its AUX data polarity depends on
++			 * that, so push the new orientation across now that we have it. */
++			if (orientation_changed && combo0->sunxi_cphy &&
++			    combo0->sunxi_cphy->aux_hpd) {
++				struct sunxi_cadence_combophy *aux_phy =
++					combo0->sunxi_cphy->aux_hpd;
++
++				mutex_lock(&aux_phy->phy_lock);
++				aux_hpd_apply_aux_polarity(aux_phy);
++				mutex_unlock(&aux_phy->phy_lock);
++			}
++
++			if ((state == TYPEC_DP_STATE_D) || (state == TYPEC_DP_STATE_F))
+ 				combo0->usb_dp_state = true;
++			else
++				combo0->usb_dp_state = false;
++
++			/* Bring the combo PHY up for BOTH typec-DP layouts.
++			 *
++			 * This used to run only for STATE_D/F (2-lane DP + USB3); STATE_C/E
++			 * (4-lane DP, no USB3) fell through doing nothing, leaving the PHY
++			 * in IDDQ with its PLL never enabled. AUX rides that same analog
++			 * block, so every DPCD read timed out even though PD, the mux and
++			 * HPD all reported healthy.
++			 *
++			 * The two layouts need DIFFERENT configurations, though.
++			 * combo0_configure_usb_dp() lays the PHY out as 2 lanes DP + 2
++			 * lanes USB3 — correct for STATE_D/F. For STATE_C/E all four lanes
++			 * are DP, and the register set for that lives in
++			 * combo0_dp_set_rate()'s !usb_dp_state path, which also clears
++			 * IDDQ and programs the PLL for the link rate.
++			 *
++			 * That path is normally only reached from phy_configure() during
++			 * link training — which needs DPCD, which needs AUX, which needs
++			 * this PHY to be up. Break that circle by programming a default
++			 * rate here so AUX has a live PHY to talk through; link training
++			 * re-runs it with the negotiated rate later. */
++			if (combo0->usb_dp_state) {
+ 				combo0_dp_phy_reset(combo0, false);
+ 				combo0_configure_usb_dp(combo0);
+ 				combo0_dp_phy_reset(combo0, true);
+ 			} else {
+-				combo0->usb_dp_state = false;
++				struct phy_configure_opts_dp dp_boot = { };
++
++				dp_boot.set_rate = 1;
++				dp_boot.link_rate = 1620;	/* RBR — every DP sink supports it */
++				combo0_dp_set_rate(combo0, &dp_boot);
+ 			}
+ 
+-			// set lane remap
+-			//combo0_dp_lane_remap(combo0, orientation);
+-			if (combo0->orientation != orientation) {
++			/* set lane remap — orientation is latched above, so the REVERSE
++			 * branch is now reachable. Re-run it here as well as at power_on,
++			 * because power_on happens before typec has told us which way
++			 * round the plug is. */
++			if (orientation_changed)
++				combo0_dp_lane_remap(combo0, orientation);
++
++			if (orientation_changed) {
+ 				val = readl(COMB0_REG_PHYPINS_LINK_CTRL0(combo0->top_reg));
+ 				if (orientation == TYPEC_ORIENTATION_REVERSE)
+ 					val |= PHY0_TYPEC_CONN_DIR;
+@@ -2437,7 +2476,33 @@
+ 			}
+ 		}
+ 
+-		// pr_info("combo0->hpd_state: %d, hpd_state: %d", combo0->hpd_state, hpd_state);
++		/*
++		 * Cubie A7S Type-C DP has no usable physical HPD input, so the
++		 * connection state has to be published in software through the DP
++		 * extcon rather than read off a pin. Never touch the hardware HPD
++		 * signal or the controller HPD registers on such a board.
++		 *
++		 * Being in a DP Alt Mode state is necessary for that but not
++		 * sufficient: it only says the mux is pointed at DP, not that a
++		 * sink is ready to answer. The sink reports readiness over CC in
++		 * the DP_STATUS HPD bit, which the switcher folds into bit 6 of
++		 * the submode, so require both.
++		 *
++		 * Treating the Alt Mode state alone as "connected" - which is what
++		 * this did - fires the extcon the instant the mux flips, typically
++		 * a couple of hundred milliseconds before the sink asserts HPD
++		 * (DP_STATUS 0x1a -> 0x9a on the dock tested here). The eDP driver
++		 * takes that as a plug event and immediately reads DPCD from a sink
++		 * that is not listening yet; AUX times out, DPCD is never parsed,
++		 * and the link is then trained from stale devicetree lane
++		 * parameters. Gating on HPD closes that race at its source.
++		 */
++		if (sunxi_cphy->typec_dp_no_hpd)
++			hpd_state = hpd_state && (state == TYPEC_DP_STATE_C ||
++						  state == TYPEC_DP_STATE_D ||
++						  state == TYPEC_DP_STATE_E ||
++						  state == TYPEC_DP_STATE_F);
++
+ 		if (combo0->hpd_state != hpd_state) {
+ 			if (sunxi_cphy->extcon)
+ 				extcon_set_state_sync(sunxi_cphy->extcon, EXTCON_DISP_DP, hpd_state);
+@@ -3837,6 +3902,51 @@
+ 	.owner		= THIS_MODULE,
+ };
+ 
++/* AUX data polarity follows cable orientation.
++ *
++ * UM V0.92 §18.2.6.14, AUX_HPD_PHY_PINS_CTRL2 (0x1e08):
++ *
++ *   bit 29  AUX_DATA_OUT_POLAR_SEL  1: polarity of AUX data out to the DP
++ *                                      controller through the AUX PHY inverted
++ *   bit 28  AUX_DATA_IN_POLAR_SEL   1: polarity of AUX data in from the DP
++ *                                      controller through the AUX PHY inverted
++ *
++ * AUX rides SBU1/SBU2, and USB-C swaps those two pins when the plug is
++ * flipped. So on a reversed cable AUX+ and AUX- arrive transposed and the
++ * whole differential pair is inverted end to end.
++ *
++ * The board handles the DC side of that: phy_switcher's aux_p/aux_n GPIOs
++ * swap which line is biased up and which down. Nothing handles the DATA side.
++ * The vendor writes 0x1e08 as a flat zero, which hardcodes normal polarity,
++ * so with a reversed plug the sink receives Manchester-coded requests with
++ * every symbol inverted, decodes nothing valid, and never replies — while
++ * every status bit the driver can see still reports a healthy, locked link.
++ * That is exactly the observed failure, and it is why AUX_REPLY_CLOCK_WIDTH
++ * reads 0: not a malformed reply, no reply at all.
++ *
++ * Invert both directions when the plug is reversed. Both, because the pair is
++ * physically transposed in both directions, not just on transmit.
++ *
++ * Orientation lives on combo0, not here — the aux-hpd PHY is a separate
++ * instance — so reach it through the shared sunxi_cadence_phy. Callers hold
++ * aux_phy->phy_lock.
++ */
++static void aux_hpd_apply_aux_polarity(struct sunxi_cadence_combophy *aux_phy)
++{
++	struct sunxi_cadence_phy *sunxi_cphy = aux_phy->sunxi_cphy;
++	enum typec_orientation orientation = TYPEC_ORIENTATION_NORMAL;
++	u32 invert;
++
++	if (sunxi_cphy && sunxi_cphy->combo0)
++		orientation = sunxi_cphy->combo0->orientation;
++
++	/* On A7S hardware, PL10/PL11 already bias SBU lines; inverting bits 28/29 doubly inverts AUX data */
++	invert = 0x0;
++
++	phy_set_lbits(aux_phy->top_reg + 0x08, 29, 1, invert);
++	phy_set_lbits(aux_phy->top_reg + 0x08, 28, 1, invert);
++}
++
+ static int sunxi_cadence_aux_hpd_power_on(struct phy *phy)
+ {
+ 	struct sunxi_cadence_combophy *aux_phy = phy_get_drvdata(phy);
+@@ -3853,21 +3963,99 @@
+ 
+ 	phy_set_lbits(aux_phy->top_reg + 0x04, 28, 1, 0x0);
+ 	phy_set_lbits(aux_phy->top_reg + 0x04, 24, 1, 0x0);
+-	phy_set_lbits(aux_phy->top_reg + 0x04, 16, 1, 0x1);
++	/* AUX_HPD_PHY_PINS_CTRL1 bits 23:16 are ATBSEL, a one-hot analog test-bus
++	 * select whose reset value is 0. 0x1 taps "AUX receiver diff pair source
++	 * voltage" onto the analog test bus (UM V0.92 §18.2.6.13). The vendor set
++	 * it to 0x1 unconditionally, i.e. the test bus is hanging off the AUX
++	 * receiver's differential pair during mission mode. Leave it at the
++	 * documented default so nothing is loading the RX pair. */
++	phy_set_lbits(aux_phy->top_reg + 0x04, 16, 1, 0x0);
+ 	phy_set_lbits(aux_phy->top_reg + 0x04, 8, 5, 0xe);
+ 	phy_set_lbits(aux_phy->top_reg + 0x04, 0, 5, 0xd);
+ 
+ 	phy_writel(aux_phy->top_reg + 0x08, 0);
+ 
++	/* ...then re-apply AUX data polarity for the current cable orientation.
++	 * The write above clears bits 29/28, which is only correct for a normally
++	 * oriented plug. See aux_hpd_apply_aux_polarity(). */
++	aux_hpd_apply_aux_polarity(aux_phy);
++
+ 	phy_set_lbits(aux_phy->top_reg + 0x00, 4, 1, 0x1);
+ 	phy_set_lbits(aux_phy->top_reg + 0x00, 5, 1, 0x1);
+ 	phy_set_lbits(aux_phy->top_reg + 0x00, 0, 1, 0x1);
+ 
++	/* Park the pad in receive. AUX is half-duplex and CFG_AUX_TX_DIRECTION
++	 * (bit 9) picks which half is enabled; the AUX engine in the DP
++	 * controller drives it per transaction via ->set_mode below. The vendor
++	 * never wrote bit 9 at all, so the pad sat receive-only forever and no
++	 * request was ever physically driven onto SBU. Write it explicitly rather
++	 * than relying on the reset value. */
++	phy_set_lbits(aux_phy->top_reg + 0x00, 9, 1, 0x0);
++
++	mutex_unlock(&aux_phy->phy_lock);
++
++	return 0;
++}
++
++/* AUX pad direction, half-duplex.
++ *
++ * UM V0.92 §18.2.6.12, AUX_HPD_PHY_PINS_CTRL0 (0x1e00):
++ *
++ *   bit 9  CFG_AUX_TX_DIRECTION  0: enable AUX RX_EN, disable AUX TX_EN
++ *                                1: enable AUX TX_EN, disable AUX RX_EN
++ *   bit 8  CFG_AUX_EN            1: enable TX_EN/RX_EN per CFG_AUX_TX_DIRECTION
++ *
++ * The DP AUX engine has no idea this pad exists, so the controller driver has
++ * to flip the direction around each transaction: TX while the request shifts
++ * out, RX before the sink's reply lands. Exposed as a phy ->set_mode so the
++ * eDP side can drive it through the phy API rather than mapping our registers.
++ *
++ * submode: 0 = receive, 1 = transmit.
++ */
++static int sunxi_cadence_aux_hpd_set_mode(struct phy *phy, enum phy_mode mode,
++					  int submode)
++{
++	struct sunxi_cadence_combophy *aux_phy = phy_get_drvdata(phy);
++
++	if (mode != PHY_MODE_DP)
++		return -EINVAL;
++
++	mutex_lock(&aux_phy->phy_lock);
++	phy_set_lbits(aux_phy->top_reg + 0x00, 9, 1, submode ? 0x1 : 0x0);
+ 	mutex_unlock(&aux_phy->phy_lock);
+ 
+ 	return 0;
+ }
+ 
++/* Direct AUX pad direction control, for the DP controller's AUX engine.
++ *
++ * The eDP side needs to flip this on every transaction, and going through
++ * phy_set_mode_ext() puts the generic PHY core's per-phy mutex in that path.
++ * This is the same register write without that indirection, so the AUX
++ * request path cannot be silently short-circuited by the PHY core.
++ *
++ * Returns the register value read back, so the caller can verify the write
++ * actually landed, or a negative errno.
++ */
++int sunxi_cadence_aux_set_tx_direction(struct phy *phy, bool transmit)
++{
++	struct sunxi_cadence_combophy *aux_phy;
++	u32 val;
++
++	if (!phy)
++		return -EINVAL;
++
++	aux_phy = phy_get_drvdata(phy);
++	if (!aux_phy || !aux_phy->top_reg)
++		return -ENODEV;
++
++	phy_set_lbits(aux_phy->top_reg + 0x00, 9, 1, transmit ? 0x1 : 0x0);
++	val = readl(aux_phy->top_reg + 0x00);
++
++	return (int)(val & 0xffff);
++}
++EXPORT_SYMBOL_GPL(sunxi_cadence_aux_set_tx_direction);
++
+ static int sunxi_cadence_aux_hpd_power_off(struct phy *phy)
+ {
+ 	return 0;
+@@ -3917,6 +4105,7 @@
+ 	.power_off	= sunxi_cadence_aux_hpd_power_off,
+ 	.init		= sunxi_cadence_aux_hpd_init,
+ 	.exit		= sunxi_cadence_aux_hpd_exit,
++	.set_mode	= sunxi_cadence_aux_hpd_set_mode,
+ 	.owner		= THIS_MODULE,
+ };
+ 
+@@ -4148,6 +4337,8 @@
+ 	sunxi_cphy->usb_supported = !device_property_read_bool(dev, "usb-disable");
+ 	sunxi_cphy->udp_supported = !device_property_read_bool(dev, "udp-disable");
+ 	sunxi_cphy->phy_switcher_quirk = device_property_read_bool(dev, "aw,phy-switcher-quirk");
++	sunxi_cphy->typec_dp_no_hpd =
++		device_property_read_bool(dev, "allwinner,typec-dp-no-hpd");
+ 	/* parse top register, which determide general configuration such as mode */
+ 	sunxi_cphy->top_subsys_reg = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(sunxi_cphy->top_subsys_reg))

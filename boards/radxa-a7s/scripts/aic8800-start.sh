@@ -29,6 +29,22 @@ if [ -e /sys/devices/virtual/misc/sunxi-rfkill/wlan/state ]; then
     echo 1 > /sys/devices/virtual/misc/sunxi-rfkill/wlan/state 2>/dev/null || true
 fi
 
+# 3b. Rebind sunxi-ehci controllers if AIC8800 USB dongle failed early probe (-110)
+if ! lsusb 2>/dev/null | grep -qiE "a69c:|1111:1111"; then
+    EHCI_DRV="/sys/bus/platform/drivers/sunxi-ehci"
+    if [ -d "$EHCI_DRV" ]; then
+        echo "[*] Rebinding sunxi-ehci controllers to enumerate USB AIC8800..."
+        for dev in 4101000.ehci0-controller 4200000.ehci1-controller; do
+            if [ -e "$EHCI_DRV/$dev" ]; then
+                echo "$dev" > "$EHCI_DRV/unbind" 2>/dev/null || true
+                sleep 0.5
+                echo "$dev" > "$EHCI_DRV/bind" 2>/dev/null || true
+            fi
+        done
+        sleep 2
+    fi
+fi
+
 # 4. Check ZeroCD / mass-storage mode (1111:1111 or a69c:572x)
 if [ -x /usr/sbin/usb_modeswitch ] && lsusb 2>/dev/null | grep -qiE "1111:1111|a69c:572"; then
     echo "[*] Switching AIC adapter out of ZeroCD storage mode..."

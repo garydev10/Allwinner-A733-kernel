@@ -1,0 +1,246 @@
+#!/bin/bash
+set -euo pipefail
+
+# Required environment variables from GitHub Actions workflow:
+#   BOARD_DIR, BOARD_NAME, BOARD_HOST, BOARD_USER, DTB_NAME, IMG_PREFIX,
+#   ENV_FILE, RELEASE_FILE, MOTD_FILE, RELEASE, FLAVOUR
+: "${BOARD_DIR:?}" "${BOARD_NAME:?}" "${BOARD_HOST:?}" "${BOARD_USER:?}"
+: "${DTB_NAME:?}" "${IMG_PREFIX:?}" "${ENV_FILE:?}" "${RELEASE_FILE:?}" "${MOTD_FILE:?}"
+: "${RELEASE:?}" "${FLAVOUR:?}"
+
+RAW_IMG=$(find orangepi-build/output/ -type f -name "*.img" | head -n 1)
+test -n "$RAW_IMG"
+KVER_RAW=$(basename "$RAW_IMG" | grep -oP "linux\K6\.[0-9]+(\.[0-9]+)?" || echo "6.18")
+OUT_IMG="${IMG_PREFIX}_${RELEASE}_${FLAVOUR}_linux${KVER_RAW}.img"
+sudo mv "$RAW_IMG" "$OUT_IMG"
+
+UBOOT_BIN="u-boot-mainline-framebuffer/u-boot-sunxi-with-spl.bin"
+test -f "$UBOOT_BIN"
+
+LOOP=""
+MNT="/mnt/ci_${BOARD_DIR}"
+cleanup() {
+  set +e
+  if [ -n "$MNT" ] && mountpoint -q "$MNT"; then
+    sudo umount "$MNT"
+  fi
+  if [ -n "$LOOP" ]; then
+    sudo losetup -d "$LOOP" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
+LOOP=$(sudo losetup -fP --show "$OUT_IMG")
+sudo dd if="$UBOOT_BIN" of="$LOOP" bs=512 seek=16 conv=notrunc status=none
+sudo partprobe "$LOOP" 2>/dev/null || true
+sleep 1
+
+sudo mkdir -p "$MNT"
+sudo mount "${LOOP}p1" "$MNT"
+
+# 1. Install board DTB with 25 MHz MMC safety clamp
+DTB=$(find "boards/${BOARD_DIR}" -name "${DTB_NAME}" | head -n 1)
+[ -n "$DTB" ] || DTB=$(find "boards/${BOARD_DIR}" -name "*.dtb" | head -n 1)
+test -n "$DTB"
+
+TMP_DTB="/tmp/clamped_${BOARD_DIR}.dtb"
+cp -f "$DTB" "$TMP_DTB"
+fdtput -t u "$TMP_DTB" /soc@3000000/mmc@4020000 max-frequency 25000000 || true
+for prop in sd-uhs-sdr50 sd-uhs-ddr50 sd-uhs-sdr104 vqmmc-supply; do
+  fdtput -d "$TMP_DTB" /soc@3000000/mmc@4020000 "$prop" 2>/dev/null || true
+done
+
+sudo cp -f "$TMP_DTB" "$MNT/boot/board.dtb"
+sudo mkdir -p "$MNT/boot/dtb/allwinner"
+sudo cp -f "$TMP_DTB" "$MNT/boot/dtb/allwinner/${DTB_NAME}"
+for dtb_dir in "$MNT"/boot/dtb-*/allwinner; do
+  [ -d "$dtb_dir" ] && sudo cp -f "$TMP_DTB" "${dtb_dir}/${DTB_NAME}"
+done
+rm -f "$TMP_DTB"
+
+# 2. Boot bitmaps & board-specific boot environment / boot.scr
+[ -f "boards/${BOARD_DIR}/boot.bmp" ] && sudo cp -f "boards/${BOARD_DIR}/boot.bmp" "$MNT/boot/boot.bmp"
+[ -f "boards/${BOARD_DIR}/logo.bmp" ] && sudo cp -f "boards/${BOARD_DIR}/logo.bmp" "$MNT/boot/logo.bmp"
+
+if [ -f "$MNT/boot/orangepiEnv.txt" ]; then
+  sudo cp -f "$MNT/boot/orangepiEnv.txt" "$MNT/boot/${ENV_FILE}"
+  sudo rm -f "$MNT/boot/orangepiEnv.txt"
+fi
+if [ -f "$MNT/boot/${ENV_FILE}" ]; then
+  sudo sed -i \
+    -e "s/^verbosity=.*/verbosity=0/" \
+    -e "s/^bootlogo=.*/bootlogo=true/" \
+    -e "s/^console=.*/console=both/" \
+    -e "s|^fdtfile=.*|fdtfile=allwinner/${DTB_NAME}|" \
+    "$MNT/boot/${ENV_FILE}"
+  grep -q "^fdtfile=" "$MNT/boot/${ENV_FILE}" || echo "fdtfile=allwinner/${DTB_NAME}" | sudo tee -a "$MNT/boot/${ENV_FILE}" >/dev/null
+  grep -q "^extraargs=" "$MNT/boot/${ENV_FILE}" || echo "extraargs=quiet vt.global_cursor_default=0" | sudo tee -a "$MNT/boot/${ENV_FILE}" >/dev/null
+fi
+
+if [ -f "$MNT/boot/boot.cmd" ]; then
+  sudo sed -i \
+    -e "s/orangepiEnv\.txt/${ENV_FILE}/g" \
+    -e "s/console=tty1/console=tty2/g" \
+    -e "s/setenv verbosity \"7\"/setenv verbosity \"0\"/g" \
+    -e "s/setenv bootlogo \"false\"/setenv bootlogo \"true\"/g" \
+    -e "s/splash=verbose/quiet vt.global_cursor_default=0/g" \
+    -e "s/sun60i-a733-orangepi-4-pro\.dtb/${DTB_NAME}/g" \
+    "$MNT/boot/boot.cmd"
+  sudo mkimage -C none -A arm -T script -d "$MNT/boot/boot.cmd" "$MNT/boot/boot.scr"
+fi
+
+for f in "$MNT/boot/extlinux/extlinux.conf" "$MNT/extlinux/extlinux.conf"; do
+  if [ -f "$f" ]; then
+    sudo sed -i "s/console=tty1/console=tty2/g; s/loglevel=4/loglevel=0 quiet vt.global_cursor_default=0/g; s|sun60i-a733-[^ ]*\.dtb|board.dtb|g" "$f"
+  fi
+done
+
+# 3. Full branding cleanup & board identity
+sudo rm -f "$MNT/etc/orangepi"* "$MNT/etc/motd" "$MNT/etc/legal" \
+  "$MNT/etc/profile.d/"*orangepi* "$MNT/etc/default/orangepi"* \
+  "$MNT/etc/update-motd.d/"*orangepi* "$MNT/etc/update-motd.d/"*radxa* "$MNT/etc/update-motd.d/"*bananapi* \
+  "$MNT/etc/systemd/system/"*orangepi* "$MNT/etc/systemd/system/"*/*.wants/*orangepi* \
+  "$MNT/lib/systemd/system/"*orangepi* "$MNT/usr/lib/systemd/system/"*orangepi* 2>/dev/null || true
+sudo touch "$MNT/etc/motd"
+
+echo "$BOARD_HOST" | sudo tee "$MNT/etc/hostname" >/dev/null
+if [ -f "$MNT/etc/hosts" ]; then
+  sudo sed -i "s/orangepi4pro/${BOARD_HOST}/g" "$MNT/etc/hosts"
+  if ! grep -q "$BOARD_HOST" "$MNT/etc/hosts"; then
+    printf "127.0.1.1\t%s\n" "$BOARD_HOST" | sudo tee -a "$MNT/etc/hosts" >/dev/null
+  fi
+fi
+
+sudo tee "$MNT/etc/${RELEASE_FILE}" >/dev/null << REL_EOF
+BOARD=${BOARD_DIR}
+BOARD_NAME="${BOARD_NAME}"
+BOARDFAMILY=sun60iw2
+LINUXFAMILY=sun60iw2
+DISTRIBUTION_CODENAME=${RELEASE}
+IMAGE_TYPE=${FLAVOUR}
+ARCH=arm64
+REL_EOF
+
+if [ -f "$MNT/etc/os-release" ]; then
+  sudo sed -i "s/^PRETTY_NAME=\"\(.*\)\"/PRETTY_NAME=\"${BOARD_NAME} (\1)\"/" "$MNT/etc/os-release"
+fi
+
+printf "%s (%s %s) \\n \\l\n\n" "$BOARD_NAME" "$RELEASE" "$FLAVOUR" | sudo tee "$MNT/etc/issue" >/dev/null
+sudo cp -f "$MNT/etc/issue" "$MNT/etc/issue.net"
+
+if [ -f "boards/${BOARD_DIR}/${MOTD_FILE}" ]; then
+  sudo cp -f "boards/${BOARD_DIR}/${MOTD_FILE}" "$MNT/etc/update-motd.d/${MOTD_FILE}"
+  sudo chmod 0755 "$MNT/etc/update-motd.d/${MOTD_FILE}"
+fi
+if [ -f "boards/${BOARD_DIR}/scripts/30-radxa-sysinfo" ]; then
+  sudo cp -f "boards/${BOARD_DIR}/scripts/30-radxa-sysinfo" "$MNT/etc/update-motd.d/30-radxa-sysinfo"
+  sudo chmod 0755 "$MNT/etc/update-motd.d/30-radxa-sysinfo"
+fi
+
+# 4. Ensure board user exists and configure tty1 autologin + bootsplash spinner
+if ! grep -q "^${BOARD_USER}:" "$MNT/etc/passwd"; then
+  PASS_HASH=$(openssl passwd -6 -salt "a733${BOARD_USER}" "${BOARD_USER}")
+  NEXT_UID=1000
+  while grep -q ":${NEXT_UID}:" "$MNT/etc/passwd"; do
+    NEXT_UID=$((NEXT_UID + 1))
+  done
+  echo "${BOARD_USER}:x:${NEXT_UID}:${NEXT_UID}:${BOARD_NAME},,,:/home/${BOARD_USER}:/bin/bash" | sudo tee -a "$MNT/etc/passwd" >/dev/null
+  echo "${BOARD_USER}:${PASS_HASH}:19700:0:99999:7:::" | sudo tee -a "$MNT/etc/shadow" >/dev/null
+  echo "${BOARD_USER}:x:${NEXT_UID}:" | sudo tee -a "$MNT/etc/group" >/dev/null
+  for grp in sudo adm dialout audio video plugdev users netdev tty disk; do
+    if grep -q "^${grp}:" "$MNT/etc/group"; then
+      sudo sed -i "/^${grp}:/s/$/,${BOARD_USER}/; /^${grp}:/s/:,/:/; /^${grp}:/s/,,/,/g" "$MNT/etc/group"
+    fi
+  done
+  sudo mkdir -p "$MNT/home/${BOARD_USER}"
+  [ -d "$MNT/etc/skel" ] && sudo cp -rT "$MNT/etc/skel" "$MNT/home/${BOARD_USER}" 2>/dev/null || true
+  sudo chown -R "${NEXT_UID}:${NEXT_UID}" "$MNT/home/${BOARD_USER}"
+  sudo chmod 0750 "$MNT/home/${BOARD_USER}"
+  echo "${BOARD_USER} ALL=(ALL:ALL) NOPASSWD:ALL" | sudo tee "$MNT/etc/sudoers.d/010_${BOARD_USER}-nopasswd" >/dev/null
+  sudo chmod 0440 "$MNT/etc/sudoers.d/010_${BOARD_USER}-nopasswd"
+fi
+
+sudo cp -f scripts/plymouth-bootsplash-spinner "$MNT/usr/local/bin/plymouth-bootsplash-spinner"
+sudo chmod 0755 "$MNT/usr/local/bin/plymouth-bootsplash-spinner"
+
+sudo tee "$MNT/etc/systemd/system/plymouth-bootsplash.service" >/dev/null << SVC_EOF
+[Unit]
+Description=${BOARD_NAME} Framebuffer Boot Splash Spinner
+DefaultDependencies=no
+After=systemd-udevd.service
+Before=getty.target systemd-user-sessions.service plymouth-quit.service getty@tty1.service
+Conflicts=shutdown.target reboot.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/plymouth-bootsplash-spinner
+StandardOutput=null
+StandardError=null
+Restart=no
+
+[Install]
+WantedBy=sysinit.target
+SVC_EOF
+
+sudo mkdir -p "$MNT/etc/systemd/system/sysinit.target.wants"
+sudo ln -sf /etc/systemd/system/plymouth-bootsplash.service "$MNT/etc/systemd/system/sysinit.target.wants/plymouth-bootsplash.service"
+sudo ln -sf /dev/null "$MNT/etc/systemd/system/plymouth-quit-wait.service"
+sudo ln -sf /dev/null "$MNT/etc/systemd/system/plymouth-start.service"
+
+sudo mkdir -p "$MNT/etc/systemd/system/getty@tty1.service.d" "$MNT/etc/systemd/system/getty.target.wants"
+sudo ln -sf /lib/systemd/system/getty@.service "$MNT/etc/systemd/system/getty.target.wants/getty@tty1.service"
+sudo tee "$MNT/etc/systemd/system/getty@tty1.service.d/override.conf" >/dev/null << TTY_EOF
+[Unit]
+Description=${BOARD_NAME} Interactive Console
+After=systemd-user-sessions.service rc-local.service plymouth-bootsplash.service
+
+[Service]
+ExecStart=
+ExecStartPre=-/bin/touch /run/bootsplash-stop
+ExecStartPre=-/bin/systemctl --no-block stop plymouth-bootsplash.service
+ExecStartPre=-/usr/bin/plymouth quit
+ExecStart=-/sbin/agetty --noclear --autologin ${BOARD_USER} %I \$TERM
+Type=idle
+Restart=always
+RestartSec=1
+TTY_EOF
+
+# 5. AIC8800 Wi-Fi 6 & MMC discard hardening
+if [ -f "boards/${BOARD_DIR}/scripts/aic8800-start.sh" ]; then
+  sudo cp -f "boards/${BOARD_DIR}/scripts/aic8800-start.sh" "$MNT/usr/local/bin/aic8800-start.sh"
+  sudo chmod 0755 "$MNT/usr/local/bin/aic8800-start.sh"
+fi
+if [ -f "boards/${BOARD_DIR}/scripts/aic8800.service" ]; then
+  sudo cp -f "boards/${BOARD_DIR}/scripts/aic8800.service" "$MNT/etc/systemd/system/aic8800.service"
+  sudo mkdir -p "$MNT/etc/systemd/system/multi-user.target.wants"
+  sudo ln -sf /etc/systemd/system/aic8800.service "$MNT/etc/systemd/system/multi-user.target.wants/aic8800.service"
+fi
+
+FW_SRC="boards/${BOARD_DIR}/firmware/aic8800D80"
+[ -d "$FW_SRC" ] || FW_SRC="boards/radxa-a7a/firmware/aic8800D80"
+if [ -d "$FW_SRC" ]; then
+  sudo mkdir -p "$MNT/lib/firmware/aic8800D80"
+  sudo cp -rf "$FW_SRC/"* "$MNT/lib/firmware/aic8800D80/"
+  sudo ln -sf aic8800D80 "$MNT/lib/firmware/aic8800d80" 2>/dev/null || true
+fi
+
+sudo mkdir -p "$MNT/etc/udev/rules.d"
+sudo tee "$MNT/etc/udev/rules.d/60-mmc-disable-discard.rules" >/dev/null << UDEV_EOF
+ACTION=="add|change", KERNEL=="mmcblk[0-9]", SUBSYSTEM=="block", ATTR{queue/discard_max_bytes}="0"
+UDEV_EOF
+sudo ln -sf /dev/null "$MNT/etc/systemd/system/fstrim.timer" 2>/dev/null || true
+sudo ln -sf /dev/null "$MNT/etc/systemd/system/fstrim.service" 2>/dev/null || true
+
+# 6. Strip private WireGuard config
+sudo rm -f "$MNT/etc/wireguard/wg0.conf" "$MNT/etc/systemd/system/multi-user.target.wants/wg-quick@wg0.service"
+
+# 7. Unmount cleanly & compress with sudo xz
+sync
+sudo umount "$MNT"
+sudo losetup -d "$LOOP"
+LOOP=""
+
+sudo xz -T0 -6 "$OUT_IMG"
+sudo chown "$(id -u):$(id -g)" "${OUT_IMG}.xz"
+sha256sum "${OUT_IMG}.xz" > "${OUT_IMG}.xz.sha256"
+ls -lh "${OUT_IMG}.xz" "${OUT_IMG}.xz.sha256"

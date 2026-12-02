@@ -66,7 +66,7 @@ jobs:
       - name: Build Radxa Cubie A7S U-Boot Mainline Framebuffer
         run: |
           BL31_BIN="$(pwd)/boards/radxa-a7s/bootloader/mainline-uboot/bl31.bin"
-          [ -f "$BL31_BIN" ] || BL31_BIN="$(pwd)/boards/radxa-a7a/bootloader/mainline-uboot/bl31.bin"
+          test -f "$BL31_BIN"
           cd u-boot-mainline-framebuffer
           make ARCH=arm CROSS_COMPILE=aarch64-linux-gnu- radxa-cubie-a7s_defconfig
           make ARCH=arm CROSS_COMPILE=aarch64-linux-gnu- BL31="$BL31_BIN" -j$(nproc)
@@ -76,12 +76,10 @@ jobs:
           git -C orangepi-build apply ../patch/orangepi-build.patch || true
           mkdir -p orangepi-build/external/patch/kernel/sun60iw2-next
           cp -f patch/*.patch orangepi-build/external/patch/kernel/sun60iw2-next/ 2>/dev/null || true
+          mkdir -p orangepi-build/external/patch/kernel/sun60iw2-next-bsp
+          cp -f patch/bsp/*.patch orangepi-build/external/patch/kernel/sun60iw2-next-bsp/ 2>/dev/null || true
           mkdir -p orangepi-build/external/config/kernel
           cp -f a733-allwinner-kernel/config/a733_linux6.18_defconfig orangepi-build/external/config/kernel/linux-sun60iw2-next-a733.config
-
-          # Stage custom a733-allwinner-kernel BSP driver overrides
-          mkdir -p orangepi-build/userpatches/overlay/a733-bsp
-          cp -r a733-allwinner-kernel/bsp/* orangepi-build/userpatches/overlay/a733-bsp/
 
           BUILD_MINIMAL="no"
           BUILD_DESKTOP="no"
@@ -106,50 +104,25 @@ jobs:
             ${DESKTOP_ENV_ARGS}
 
       - name: Customize Image for Radxa Cubie A7S
-        run: |
-          RAW_IMG=$(find orangepi-build/output/ -type f -name "*.img" | head -n 1)
-          test -n "$RAW_IMG"
-          OUT_IMG="Radxa-Cubie-A7S_${{ inputs.release }}_${{ inputs.flavour }}_linux6.18.64.img"
-          sudo mv "$RAW_IMG" "$OUT_IMG"
-
-          LOOP=$(sudo losetup -fP --show "$OUT_IMG")
-          [ -f u-boot-mainline-framebuffer/u-boot-sunxi-with-spl.bin ] && \
-            sudo dd if=u-boot-mainline-framebuffer/u-boot-sunxi-with-spl.bin of="$LOOP" bs=512 seek=16 conv=notrunc status=none || true
-
-          MNT="/mnt/ci_radxa-a7s"
-          sudo mkdir -p "$MNT"
-          sudo mount "${LOOP}p1" "$MNT"
-
-          DTB=$(find "boards/radxa-a7s" -name "sun60i-a733-cubie-a7s.dtb" | head -n 1)
-          [ -n "$DTB" ] || DTB=$(find "boards/radxa-a7s" -name "*.dtb" | head -n 1)
-          if [ -n "$DTB" ]; then
-            sudo cp "$DTB" "$MNT/boot/board.dtb"
-            sudo fdtput -t u "$MNT/boot/board.dtb" /soc@3000000/mmc@4020000 max-frequency 25000000 || true
-            for prop in sd-uhs-sdr50 sd-uhs-ddr50 sd-uhs-sdr104 vqmmc-supply; do
-              sudo fdtput -d "$MNT/boot/board.dtb" /soc@3000000/mmc@4020000 $prop 2>/dev/null || true
-            done
-          fi
-
-          [ -f "boards/radxa-a7s/boot.bmp" ] && sudo cp "boards/radxa-a7s/boot.bmp" "$MNT/boot/boot.bmp"
-          [ -f "boards/radxa-a7s/logo.bmp" ] && sudo cp "boards/radxa-a7s/logo.bmp" "$MNT/boot/logo.bmp"
-          [ -f "boards/radxa-a7s/10-radxa-header" ] && sudo cp "boards/radxa-a7s/10-radxa-header" "$MNT/etc/update-motd.d/10-radxa-header"
-
-          for f in "$MNT/boot/extlinux/extlinux.conf" "$MNT/extlinux/extlinux.conf" "$MNT/boot/radxaEnv.txt" "$MNT/boot/boot.cmd"; do
-            if [ -f "$f" ]; then
-              sudo sed -i "s/console=tty1/console=tty2/g; s/loglevel=4/loglevel=0 quiet vt.global_cursor_default=0/g" "$f"
-            fi
-          done
-          sudo rm -f "$MNT/etc/wireguard/wg0.conf" "$MNT/etc/systemd/system/multi-user.target.wants/wg-quick@wg0.service"
-
-          sudo umount "$MNT"
-          sudo losetup -d "$LOOP"
-          xz -T0 -6 "$OUT_IMG"
-          sha256sum "${OUT_IMG}.xz" > "${OUT_IMG}.xz.sha256"
+        env:
+          BOARD_DIR: radxa-a7s
+          BOARD_NAME: "Radxa Cubie A7S"
+          BOARD_HOST: radxa-cubie-a7s
+          BOARD_USER: radxa
+          DTB_NAME: sun60i-a733-cubie-a7s.dtb
+          IMG_PREFIX: Radxa-Cubie-A7S
+          ENV_FILE: radxaEnv.txt
+          RELEASE_FILE: radxa-release
+          MOTD_FILE: 10-radxa-header
+          RELEASE: ${{ inputs.release }}
+          FLAVOUR: ${{ inputs.flavour }}
+        run: bash ./scripts/ci-customize-image.sh
 
       - name: Publish Radxa Cubie A7S GitHub Release
         if: ${{ inputs.publish_release }}
         uses: softprops/action-gh-release@v2
         with:
+          name: Radxa Cubie A7S (${{ inputs.release }} ${{ inputs.flavour }})
           tag_name: ${{ inputs.tag_name || format('radxa-cubie-a7s-{0}-{1}', inputs.release, inputs.flavour) }}
           files: |
             *.img.xz
