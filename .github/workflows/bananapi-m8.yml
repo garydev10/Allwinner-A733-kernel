@@ -76,6 +76,7 @@ jobs:
           git -C orangepi-build apply ../patch/orangepi-build.patch || true
           mkdir -p orangepi-build/external/patch/kernel/sun60iw2-next
           cp -f patch/*.patch orangepi-build/external/patch/kernel/sun60iw2-next/ 2>/dev/null || true
+          rm -f orangepi-build/external/patch/kernel/sun60iw2-next/{orangepi-build.patch,mesa-*.patch,*uboot*.patch,0004-sunxi-drm-edp*.patch,01*-dp-*.patch,0001-axp8191*.patch,0230-*.patch}
           mkdir -p orangepi-build/external/patch/kernel/sun60iw2-next-bsp
           cp -f patch/bsp/*.patch orangepi-build/external/patch/kernel/sun60iw2-next-bsp/ 2>/dev/null || true
           mkdir -p orangepi-build/external/config/kernel

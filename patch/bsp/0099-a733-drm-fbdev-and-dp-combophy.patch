@@ -1,5 +1,17 @@
+diff -ruN a/bsp/drivers/drm/Kconfig b/bsp/drivers/drm/Kconfig
+--- a/bsp/drivers/drm/Kconfig	2026-12-02 22:28:18.834995543 +0000
++++ b/bsp/drivers/drm/Kconfig	2026-11-22 02:00:18.833547166 +0000
+@@ -11,6 +11,8 @@
+ 	select DRM_GEM_DMA_HELPER
+ 	select DRM_DISPLAY_HELPER
+ 	select DRM_CLIENT
++	select DRM_CLIENT_SELECTION
++	select DRM_FBDEV_EMULATION
+ 	select VIDEOMODE_HELPERS
+ 	default n
+ 
 diff -ruN a/bsp/drivers/drm/sunxi_device/hardware/lowlevel_edp/trilinear_dp14/trilinear_dp14.c b/bsp/drivers/drm/sunxi_device/hardware/lowlevel_edp/trilinear_dp14/trilinear_dp14.c
---- a/bsp/drivers/drm/sunxi_device/hardware/lowlevel_edp/trilinear_dp14/trilinear_dp14.c	2026-10-14 08:20:03.000000000 +0100
+--- a/bsp/drivers/drm/sunxi_device/hardware/lowlevel_edp/trilinear_dp14/trilinear_dp14.c	2026-12-02 22:28:18.862995920 +0000
 +++ b/bsp/drivers/drm/sunxi_device/hardware/lowlevel_edp/trilinear_dp14/trilinear_dp14.c	2026-11-27 21:48:38.498945797 +0000
 @@ -17,6 +17,8 @@
  #include <linux/io.h>
@@ -224,7 +236,7 @@ diff -ruN a/bsp/drivers/drm/sunxi_device/hardware/lowlevel_edp/trilinear_dp14/tr
  				EDP_LOW_DBG("[%s] result: buf[%d] = 0x%x\n", __func__, i, buf[i]);
  			}
 diff -ruN a/bsp/drivers/drm/sunxi_device/sunxi_edp.c b/bsp/drivers/drm/sunxi_device/sunxi_edp.c
---- a/bsp/drivers/drm/sunxi_device/sunxi_edp.c	2026-10-14 08:20:03.000000000 +0100
+--- a/bsp/drivers/drm/sunxi_device/sunxi_edp.c	2026-12-02 22:28:18.870996029 +0000
 +++ b/bsp/drivers/drm/sunxi_device/sunxi_edp.c	2026-11-30 22:06:45.877062954 +0000
 @@ -15,6 +15,7 @@
  #include <linux/io.h>
@@ -447,14 +459,9 @@ diff -ruN a/bsp/drivers/drm/sunxi_device/sunxi_edp.c b/bsp/drivers/drm/sunxi_dev
  
  	/* if need force signal test, we force set sw and pre after training */
 diff -ruN a/bsp/drivers/drm/sunxi_drm_drv.c b/bsp/drivers/drm/sunxi_drm_drv.c
---- a/bsp/drivers/drm/sunxi_drm_drv.c	2026-12-02 22:06:24.801230063 +0000
+--- a/bsp/drivers/drm/sunxi_drm_drv.c	2026-12-02 22:28:18.870996029 +0000
 +++ b/bsp/drivers/drm/sunxi_drm_drv.c	2026-12-02 00:43:54.710625190 +0000
-@@ -1,4 +1,3 @@
--#include <drm/clients/drm_client_setup.h>
- /* SPDX-License-Identifier: GPL-2.0-or-later */
- /* Copyright(c) 2020 - 2023 Allwinner Technology Co.,Ltd. All rights reserved. */
- /* sunxi_drm_drv.c
-@@ -22,6 +21,7 @@
+@@ -21,6 +21,7 @@
  #include <drm/drm_gem_cma_helper.h>
  #else
  #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
@@ -462,7 +469,15 @@ diff -ruN a/bsp/drivers/drm/sunxi_drm_drv.c b/bsp/drivers/drm/sunxi_drm_drv.c
  #include <drm/drm_fbdev_dma.h>
  #endif
  #include <drm/drm_gem_dma_helper.h>
-@@ -613,6 +613,24 @@
+@@ -415,6 +416,7 @@
+ 	DRM_GEM_CMA_DRIVER_OPS_VMAP,
+ #else
+ 	DRM_GEM_DMA_DRIVER_OPS_VMAP,
++	DRM_FBDEV_DMA_DRIVER_OPS,
+ #endif
+ };
+ 
+@@ -611,6 +613,24 @@
  		}
  
  		crtc_state->active = true;
@@ -487,7 +502,7 @@ diff -ruN a/bsp/drivers/drm/sunxi_drm_drv.c b/bsp/drivers/drm/sunxi_drm_drv.c
  		new_conn_state = drm_atomic_get_connector_state(state, c->connector);
  		if (IS_ERR(new_conn_state)) {
  			ret = PTR_ERR(new_conn_state);
-@@ -780,6 +798,12 @@
+@@ -778,6 +798,12 @@
  		modes_count = connector->funcs->fill_modes(connector, 8192, 8192);
  		mode = list_first_entry_or_null(&connector->modes,
  				struct drm_display_mode, head);
@@ -500,7 +515,7 @@ diff -ruN a/bsp/drivers/drm/sunxi_drm_drv.c b/bsp/drivers/drm/sunxi_drm_drv.c
  		if (mode) {
  			c = kmalloc(sizeof(*c), GFP_KERNEL | __GFP_ZERO);
  			if (c) {
-@@ -835,7 +859,7 @@
+@@ -833,7 +859,7 @@
  	monitor->connector = connector;
  	monitor->crtc = crtc;
  	monitor->priv = priv;
@@ -509,7 +524,7 @@ diff -ruN a/bsp/drivers/drm/sunxi_drm_drv.c b/bsp/drivers/drm/sunxi_drm_drv.c
  	monitor->is_monitoring = true;
  
  	INIT_DELAYED_WORK(&monitor->work, sunxi_drm_mode_monitor_work_handler);
-@@ -853,6 +877,63 @@
+@@ -851,6 +877,63 @@
  	schedule_delayed_work(&monitor->work, 0);
  }
  
@@ -573,7 +588,7 @@ diff -ruN a/bsp/drivers/drm/sunxi_drm_drv.c b/bsp/drivers/drm/sunxi_drm_drv.c
  static int init_connecting(struct drm_device *drm, struct drm_crtc **crtcs, unsigned int crtc_cnt,
  				struct drm_connector **connectors, unsigned int connector_cnt)
  {
-@@ -928,31 +1009,43 @@
+@@ -926,31 +1009,43 @@
  		init_cnt++;
  	}
  
@@ -639,18 +654,17 @@ diff -ruN a/bsp/drivers/drm/sunxi_drm_drv.c b/bsp/drivers/drm/sunxi_drm_drv.c
  			}
  		}
  	}
-@@ -1265,7 +1358,8 @@
+@@ -1263,6 +1358,8 @@
  
  dev_register:
  	ret = drm_dev_register(drm, 0);
--	drm_client_setup(drm, NULL);
 +	if (!ret)
 +		drm_client_setup(drm, NULL);
  
  #if IS_ENABLED(CONFIG_PROC_FS)
  	ret = sunxi_drm_procfs_init(drm);
 diff -ruN a/bsp/drivers/drm/sunxi_drm_drv.h b/bsp/drivers/drm/sunxi_drm_drv.h
---- a/bsp/drivers/drm/sunxi_drm_drv.h	2026-10-14 08:20:03.000000000 +0100
+--- a/bsp/drivers/drm/sunxi_drm_drv.h	2026-12-02 22:28:18.870996029 +0000
 +++ b/bsp/drivers/drm/sunxi_drm_drv.h	2026-11-27 21:49:48.611904111 +0000
 @@ -101,6 +101,7 @@
  int sunxi_drm_get_device_max_fps(struct drm_device *drm);
@@ -660,8 +674,29 @@ diff -ruN a/bsp/drivers/drm/sunxi_drm_drv.h b/bsp/drivers/drm/sunxi_drm_drv.h
  struct proc_dir_entry *sunxi_drm_get_procfs_dir(void);
  
  #endif
+diff -ruN a/bsp/drivers/drm/sunxi_drm_dsi.c b/bsp/drivers/drm/sunxi_drm_dsi.c
+--- a/bsp/drivers/drm/sunxi_drm_dsi.c	2026-12-02 22:28:18.870996029 +0000
++++ b/bsp/drivers/drm/sunxi_drm_dsi.c	2026-11-22 02:00:18.837547221 +0000
+@@ -876,7 +876,7 @@
+ 			DRM_DEV_INFO(dsi->dev, "failed to enable dsi ouput\n");
+ 		if (dsi->dsi_para.mode_flags & (MIPI_DSI_ASYNC_INCELL | MIPI_DSI_SYNC_INCELL))
+ #if IS_ENABLED (CONFIG_DRM_FBDEV_EMULATION)
+-			dsi_notify_call_chain(SUNXI_PANEL_EVENT_UNBLANK,
++			sunxi_disp_notify_call_chain(SUNXI_PANEL_EVENT_UNBLANK,
+ 					dsi->dsi_para.mode_flags & MIPI_DSI_SYNC_INCELL);
+ #else
+ 			sunxi_disp_notify_call_chain(SUNXI_PANEL_EVENT_UNBLANK,
+@@ -913,7 +913,7 @@
+ 
+ 	if (dsi->dsi_para.mode_flags & (MIPI_DSI_ASYNC_INCELL | MIPI_DSI_SYNC_INCELL))
+ #if IS_ENABLED (CONFIG_DRM_FBDEV_EMULATION)
+-		dsi_notify_call_chain(SUNXI_PANEL_EVENT_BLANK,
++		sunxi_disp_notify_call_chain(SUNXI_PANEL_EVENT_BLANK,
+ 				dsi->dsi_para.mode_flags & MIPI_DSI_SYNC_INCELL);
+ #else
+ 		sunxi_disp_notify_call_chain(SUNXI_PANEL_EVENT_BLANK,
 diff -ruN a/bsp/drivers/drm/sunxi_drm_edp.c b/bsp/drivers/drm/sunxi_drm_edp.c
---- a/bsp/drivers/drm/sunxi_drm_edp.c	2026-10-14 08:20:03.000000000 +0100
+--- a/bsp/drivers/drm/sunxi_drm_edp.c	2026-12-02 22:28:18.874996082 +0000
 +++ b/bsp/drivers/drm/sunxi_drm_edp.c	2026-11-30 22:06:45.877062954 +0000
 @@ -377,8 +377,7 @@
  	/* FIXME:TODO: add edid correct when edid_corrupt occur */
@@ -1001,8 +1036,20 @@ diff -ruN a/bsp/drivers/drm/sunxi_drm_edp.c b/bsp/drivers/drm/sunxi_drm_edp.c
  		if (typec_dp_try_communication(drm_edp)) {
  			drm_edp->typec_aux_retry = 0;
  			drm_edp->hpd_state_now = true;
+diff -ruN a/bsp/drivers/drm/sunxi_fbdev_platform.c b/bsp/drivers/drm/sunxi_fbdev_platform.c
+--- a/bsp/drivers/drm/sunxi_fbdev_platform.c	2026-12-02 22:28:18.874996082 +0000
++++ b/bsp/drivers/drm/sunxi_fbdev_platform.c	2026-11-22 02:00:18.833547166 +0000
+@@ -299,7 +299,7 @@
+ 
+ 	drm_client_buffer_vunmap(info->buffer);
+ 
+-	drm_client_framebuffer_delete(info->buffer);
++	drm_client_buffer_delete(info->buffer);
+ 	info->buffer = NULL;
+ 
+ 	info->state.base.fb = NULL;
 diff -ruN a/bsp/drivers/phy/sunxi-cadence-combophy.c b/bsp/drivers/phy/sunxi-cadence-combophy.c
---- a/bsp/drivers/phy/sunxi-cadence-combophy.c	2026-10-14 08:20:03.000000000 +0100
+--- a/bsp/drivers/phy/sunxi-cadence-combophy.c	2026-12-02 22:28:18.998997755 +0000
 +++ b/bsp/drivers/phy/sunxi-cadence-combophy.c	2026-12-01 10:22:45.340469240 +0000
 @@ -129,6 +129,8 @@
  	bool usb_supported; /* USB can use combo0/1 or support only U3/U2 mode */
