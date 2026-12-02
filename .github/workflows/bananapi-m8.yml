@@ -1,0 +1,156 @@
+name: Build Banana Pi BPI-M8 Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Target Distribution"
+        required: true
+        default: "noble"
+        type: choice
+        options:
+          - noble
+          - trixie
+          - bookworm
+      flavour:
+        description: "Flavour / Edition"
+        required: true
+        default: "minimal"
+        type: choice
+        options:
+          - minimal
+          - server
+          - desktop-xfce
+      tag_name:
+        description: "Release tag (auto-generated if empty)"
+        required: false
+        default: ""
+      publish_release:
+        description: "Publish to GitHub Releases"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-bananapi-m8:
+    name: Build Banana Pi BPI-M8 (${{ inputs.release }} ${{ inputs.flavour }})
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force 2>/dev/null || true
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git make gcc g++ gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            bison flex bc libssl-dev libncurses-dev libelf-dev \
+            debootstrap qemu-user-static binfmt-support u-boot-tools rsync cpio \
+            kmod parted dosfstools fdisk xz-utils curl wget zstd pigz python3 \
+            device-tree-compiler dialog lzop libyaml-dev pkg-config swig python3-dev
+
+      - name: Clone base harness & AIC8800D80 driver
+        run: |
+          git clone --depth 1 https://github.com/orangepi-xunlong/orangepi-build.git orangepi-build
+          git clone --depth 1 https://github.com/shenmintao/aic8800d80.git aic8800d80
+
+      - name: Build Banana Pi BPI-M8 U-Boot Mainline Framebuffer
+        run: |
+          BL31_BIN="$(pwd)/boards/bananapi-m8/bootloader/mainline-uboot/bl31.bin"
+          [ -f "$BL31_BIN" ] || BL31_BIN="$(pwd)/boards/radxa-a7a/bootloader/mainline-uboot/bl31.bin"
+          cd u-boot-mainline-framebuffer
+          make ARCH=arm CROSS_COMPILE=aarch64-linux-gnu- radxa-cubie-a7a_defconfig
+          make ARCH=arm CROSS_COMPILE=aarch64-linux-gnu- BL31="$BL31_BIN" -j$(nproc)
+
+      - name: Build Banana Pi BPI-M8 Linux 6.18 Image
+        run: |
+          git -C orangepi-build apply ../patch/orangepi-build.patch || true
+          mkdir -p orangepi-build/external/patch/kernel/sun60iw2-next
+          cp -f patch/*.patch orangepi-build/external/patch/kernel/sun60iw2-next/ 2>/dev/null || true
+          mkdir -p orangepi-build/external/config/kernel
+          cp -f a733-allwinner-kernel/config/a733_linux6.18_defconfig orangepi-build/external/config/kernel/linux-sun60iw2-next-a733.config
+
+          # Stage custom a733-allwinner-kernel BSP driver overrides
+          mkdir -p orangepi-build/userpatches/overlay/a733-bsp
+          cp -r a733-allwinner-kernel/bsp/* orangepi-build/userpatches/overlay/a733-bsp/
+
+          BUILD_MINIMAL="no"
+          BUILD_DESKTOP="no"
+          DESKTOP_ENV_ARGS=""
+          case "${{ inputs.flavour }}" in
+            minimal) BUILD_MINIMAL="yes" ;;
+            server) ;;
+            desktop-xfce)
+              BUILD_DESKTOP="yes"
+              DESKTOP_ENV_ARGS="DESKTOP_ENVIRONMENT=xfce DESKTOP_ENVIRONMENT_CONFIG_NAME=config_base DESKTOP_APPGROUPS_SELECTED="
+              ;;
+          esac
+
+          cd orangepi-build
+          sudo ./build.sh \
+            BOARD=orangepi4pro \
+            BRANCH=next \
+            BUILD_OPT=image \
+            RELEASE=${{ inputs.release }} \
+            BUILD_MINIMAL=${BUILD_MINIMAL} \
+            BUILD_DESKTOP=${BUILD_DESKTOP} \
+            ${DESKTOP_ENV_ARGS}
+
+      - name: Customize Image for Banana Pi BPI-M8
+        run: |
+          RAW_IMG=$(find orangepi-build/output/ -type f -name "*.img" | head -n 1)
+          test -n "$RAW_IMG"
+          OUT_IMG="BananaPi-M8_${{ inputs.release }}_${{ inputs.flavour }}_linux6.18.64.img"
+          sudo mv "$RAW_IMG" "$OUT_IMG"
+
+          LOOP=$(sudo losetup -fP --show "$OUT_IMG")
+          [ -f u-boot-mainline-framebuffer/u-boot-sunxi-with-spl.bin ] && \
+            sudo dd if=u-boot-mainline-framebuffer/u-boot-sunxi-with-spl.bin of="$LOOP" bs=512 seek=16 conv=notrunc status=none || true
+
+          MNT="/mnt/ci_bananapi-m8"
+          sudo mkdir -p "$MNT"
+          sudo mount "${LOOP}p1" "$MNT"
+
+          DTB=$(find "boards/bananapi-m8" -name "sun60i-a733-bananapi-m8.dtb" | head -n 1)
+          [ -n "$DTB" ] || DTB=$(find "boards/bananapi-m8" -name "*.dtb" | head -n 1)
+          if [ -n "$DTB" ]; then
+            sudo cp "$DTB" "$MNT/boot/board.dtb"
+            sudo fdtput -t u "$MNT/boot/board.dtb" /soc@3000000/mmc@4020000 max-frequency 25000000 || true
+            for prop in sd-uhs-sdr50 sd-uhs-ddr50 sd-uhs-sdr104 vqmmc-supply; do
+              sudo fdtput -d "$MNT/boot/board.dtb" /soc@3000000/mmc@4020000 $prop 2>/dev/null || true
+            done
+          fi
+
+          [ -f "boards/bananapi-m8/boot.bmp" ] && sudo cp "boards/bananapi-m8/boot.bmp" "$MNT/boot/boot.bmp"
+          [ -f "boards/bananapi-m8/logo.bmp" ] && sudo cp "boards/bananapi-m8/logo.bmp" "$MNT/boot/logo.bmp"
+          [ -f "boards/bananapi-m8/10-radxa-header" ] && sudo cp "boards/bananapi-m8/10-radxa-header" "$MNT/etc/update-motd.d/10-radxa-header"
+
+          for f in "$MNT/boot/extlinux/extlinux.conf" "$MNT/extlinux/extlinux.conf" "$MNT/boot/radxaEnv.txt" "$MNT/boot/boot.cmd"; do
+            if [ -f "$f" ]; then
+              sudo sed -i "s/console=tty1/console=tty2/g; s/loglevel=4/loglevel=0 quiet vt.global_cursor_default=0/g" "$f"
+            fi
+          done
+          sudo rm -f "$MNT/etc/wireguard/wg0.conf" "$MNT/etc/systemd/system/multi-user.target.wants/wg-quick@wg0.service"
+
+          sudo umount "$MNT"
+          sudo losetup -d "$LOOP"
+          xz -T0 -6 "$OUT_IMG"
+          sha256sum "${OUT_IMG}.xz" > "${OUT_IMG}.xz.sha256"
+
+      - name: Publish Banana Pi BPI-M8 GitHub Release
+        if: ${{ inputs.publish_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag_name || format('bananapi-m8-{0}-{1}', inputs.release, inputs.flavour) }}
+          files: |
+            *.img.xz
+            *.img.xz.sha256
