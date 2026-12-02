@@ -59,3 +59,9 @@ export BSP_TOP="$(pwd)/bsp/"
 export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION=""
 make -j$(nproc) Image
 ```
+
+---
+
+## Support
+
+<a href="https://buymeacoffee.com/jonas5" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" height="46" style="height: 46px !important;"></a>
