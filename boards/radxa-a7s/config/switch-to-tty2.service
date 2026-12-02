@@ -1,0 +1,12 @@
+[Unit]
+Description=Switch Active Console to TTY2
+After=multi-user.target
+After=getty@tty2.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'if [ -x /usr/bin/chvt ]; then /usr/bin/chvt 2; elif [ -x /bin/chvt ]; then /bin/chvt 2; fi'
+
+[Install]
+WantedBy=multi-user.target

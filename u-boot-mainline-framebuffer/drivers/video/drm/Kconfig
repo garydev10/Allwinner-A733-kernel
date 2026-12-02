@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: GPL-2.0+
+
+menu "Allwinner Direct Rendering Manager"
+
+config AW_DRM
+	bool "DRM Support for Allwinner SoCs"
+	depends on VIDEO
+	select MISC
+	select DISPLAY
+	select CMD_BMP
+	select BMP_16BPP
+	select BMP_24BPP
+	select BMP_32BPP
+	default n
+	help
+	  DRM Support for Allwinner SoCs (Display Engine 352, TCON, HDMI 2.0).
+
+config AW_DRM_DE
+	bool "Support Sunxi Display Engine (DE35X)"
+	depends on AW_DRM
+	default y
+	help
+	  Support for Allwinner DE 3.5.x (sun60iw2).
+
+config AW_DRM_TCON
+	bool "Support Timing Controller (TCON)"
+	depends on AW_DRM
+	default y
+	help
+	  Support for Allwinner TCON.
+
+config AW_DRM_TCON_TOP
+	bool "Support TCON TOP"
+	depends on AW_DRM
+	default y
+	help
+	  Support for Allwinner TCON TOP.
+
+config AW_DRM_HDMI_TX
+	bool "Support HDMI Output"
+	depends on AW_DRM
+	default y
+	help
+	  Support for Allwinner HDMI transmitter.
+
+config AW_DRM_HDMI20
+	bool "Support HDMI 2.0 Output"
+	depends on AW_DRM_HDMI_TX
+	default y
+	help
+	  Support for Allwinner HDMI 2.0 (Synopsys DesignWare + SNPS PHY).
+
+endmenu

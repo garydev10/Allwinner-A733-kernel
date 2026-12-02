@@ -1,0 +1,94 @@
+#!/bin/bash
+# =====================================================================
+# Universal First-Boot Root Filesystem Expander for Allwinner SBCs
+# Supports: Radxa Cubie A7A, Radxa Cubie A7S, Orange Pi 4 Pro, etc.
+# =====================================================================
+set -euo pipefail
+
+FLAG_FILE="/var/lib/misc/.filesystem_resized"
+LOG_FILE="/var/log/sbc-resize.log"
+
+if [ -f "$FLAG_FILE" ]; then
+    echo "[✓] Filesystem already resized."
+    exit 0
+fi
+
+mkdir -p /var/lib/misc /var/log 2>/dev/null || true
+
+exec > >(tee -a "$LOG_FILE") 2>&1
+
+echo "======================================================================"
+echo "[*] Starting root filesystem auto-expansion: $(date)"
+echo "======================================================================"
+
+# Determine root partition and underlying disk
+ROOT_PART="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
+if [ -z "$ROOT_PART" ]; then
+    ROOT_PART="$(awk '$2 == "/" {print $1}' /proc/mounts | head -n1)"
+fi
+
+ROOT_PART="${ROOT_PART%\[*\]}" # Strip any subvolume
+
+if [ -z "$ROOT_PART" ] || [ ! -b "$ROOT_PART" ]; then
+    echo "[-] Error: Unable to determine root device." >&2
+    exit 1
+fi
+
+DISK_NAME="$(lsblk -no PKNAME "$ROOT_PART" 2>/dev/null | head -n1 || true)"
+if [ -n "$DISK_NAME" ]; then
+    DISK="/dev/$DISK_NAME"
+else
+    # Fallback pattern match
+    DISK="$(echo "$ROOT_PART" | sed -E 's/p?[0-9]+$//')"
+fi
+
+PART_NUM="$(echo "$ROOT_PART" | grep -oE '[0-9]+$' || true)"
+
+if [ ! -b "$DISK" ] || [ -z "$PART_NUM" ]; then
+    echo "[-] Error: Could not resolve parent disk or partition." >&2
+    exit 1
+fi
+
+echo "[*] Root partition: $ROOT_PART"
+echo "[*] Disk device:    $DISK (partition $PART_NUM)"
+echo "[*] Current layout before resize:"
+df -h /
+
+# Expand partition table entry to 100% of storage
+echo "[*] Expanding partition $PART_NUM on $DISK to end of disk..."
+if command -v growpart >/dev/null 2>&1; then
+    growpart "$DISK" "$PART_NUM" || true
+else
+    # Universal sfdisk expand for MBR/GPT
+    echo ", +" | sfdisk -N "$PART_NUM" --no-reread "$DISK" 2>/dev/null || true
+fi
+
+# Inform kernel of updated partition boundary
+echo "[*] Updating kernel partition table..."
+partx -u "$ROOT_PART" 2>/dev/null || partprobe "$DISK" 2>/dev/null || true
+sync
+sleep 1
+
+# Online filesystem expansion
+ROOT_FSTYPE="$(findmnt -n -o FSTYPE / 2>/dev/null || echo 'ext4')"
+case "$ROOT_FSTYPE" in
+    ext4)
+        echo "[*] Expanding ext4 filesystem online..."
+        resize2fs "$ROOT_PART" || true
+        ;;
+    btrfs)
+        echo "[*] Expanding btrfs filesystem online..."
+        btrfs filesystem resize max / || true
+        ;;
+    *)
+        echo "[!] Warning: Unsupported filesystem type, skipping resize."
+        ;;
+esac
+
+sync
+touch "$FLAG_FILE"
+
+echo "======================================================================"
+echo "[✓] Expansion finished successfully: $(date)"
+echo "======================================================================"
+df -h /

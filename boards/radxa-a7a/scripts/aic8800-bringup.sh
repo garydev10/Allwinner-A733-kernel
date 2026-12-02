@@ -1,0 +1,1 @@
+/usr/local/bin/aic8800-start.sh

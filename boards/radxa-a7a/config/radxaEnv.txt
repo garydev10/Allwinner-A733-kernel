@@ -1,0 +1,9 @@
+verbosity=1
+bootlogo=true
+console=serial
+earlycon=off
+overlay_prefix=sun60i-a733
+fdtfile=allwinner/sun60i-a733-cubie-a7a.dtb
+rootdev=/dev/mmcblk0p1
+rootfstype=ext4
+extraargs=cma=256M

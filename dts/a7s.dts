@@ -761,7 +761,8 @@
 };
 
 &mmc0 {
-	cd-gpios = <&pio PF 6 (GPIO_ACTIVE_HIGH | GPIO_PULL_DOWN)>;
+	broken-cd;
+	non-removable;
 	bus-width = <4>;
 	sd-uhs-sdr50;
 	sd-uhs-ddr50;
