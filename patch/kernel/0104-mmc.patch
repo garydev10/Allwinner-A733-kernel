@@ -1,19 +1,18 @@
-diff --git a/drivers/mmc/host/Kconfig b/drivers/mmc/host/Kconfig
-index c94ae4794545..7e243de550af 100644
---- a/drivers/mmc/host/Kconfig
-+++ b/drivers/mmc/host/Kconfig
-@@ -982,7 +982,6 @@ config MMC_REALTEK_USB
+diff -ruN a/drivers/mmc/host/Kconfig b/drivers/mmc/host/Kconfig
+--- a/drivers/mmc/host/Kconfig	2026-12-03 14:55:57.677214355 +0000
++++ b/drivers/mmc/host/Kconfig	2026-12-03 14:55:57.997218667 +0000
+@@ -982,7 +982,7 @@
  config MMC_SUNXI
  	tristate "Allwinner sunxi SD/MMC Host Controller support"
  	depends on ARCH_SUNXI || COMPILE_TEST
 -	depends on SUNXI_CCU
++	depends on SUNXI_CCU || AW_CCU
  	help
  	  This selects support for the SD/MMC Host Controller on
  	  Allwinner sunxi SoCs.
-diff --git a/drivers/mmc/host/sunxi-mmc.c b/drivers/mmc/host/sunxi-mmc.c
-index 8dbcff53a631..36c38597a070 100644
---- a/drivers/mmc/host/sunxi-mmc.c
-+++ b/drivers/mmc/host/sunxi-mmc.c
+diff -ruN a/drivers/mmc/host/sunxi-mmc.c b/drivers/mmc/host/sunxi-mmc.c
+--- a/drivers/mmc/host/sunxi-mmc.c	2026-12-03 14:55:57.993218614 +0000
++++ b/drivers/mmc/host/sunxi-mmc.c	2026-12-03 14:55:58.001218721 +0000
 @@ -36,6 +36,8 @@
  #include <linux/scatterlist.h>
  #include <linux/slab.h>
@@ -23,7 +22,7 @@ index 8dbcff53a631..36c38597a070 100644
  
  /* register offset definitions */
  #define SDXC_REG_GCTRL	(0x00) /* SMC Global Control Register */
-@@ -277,6 +279,9 @@ struct sunxi_mmc_host {
+@@ -277,6 +279,9 @@
  
  	/* clock management */
  	struct clk	*clk_ahb;
@@ -33,7 +32,7 @@ index 8dbcff53a631..36c38597a070 100644
  	struct clk	*clk_mmc;
  	struct clk	*clk_sample;
  	struct clk	*clk_output;
-@@ -296,6 +301,11 @@ struct sunxi_mmc_host {
+@@ -296,6 +301,11 @@
  	struct mmc_request *manual_stop_mrq;
  	int		ferror;
  
@@ -45,7 +44,7 @@ index 8dbcff53a631..36c38597a070 100644
  	/* vqmmc */
  	bool		vqmmc_enabled;
  
-@@ -791,8 +801,14 @@ static int sunxi_mmc_clk_set_rate(struct sunxi_mmc_host *host,
+@@ -791,8 +801,14 @@
  		clock <<= 1;
  	}
  
@@ -60,7 +59,7 @@ index 8dbcff53a631..36c38597a070 100644
  		if (ret) {
  			dev_err(mmc_dev(mmc),
  				"error setting new timing mode\n");
-@@ -839,6 +855,13 @@ static int sunxi_mmc_clk_set_rate(struct sunxi_mmc_host *host,
+@@ -839,6 +855,13 @@
  		mmc_writel(host, REG_SD_NTSR, rval);
  	}
  
@@ -74,7 +73,7 @@ index 8dbcff53a631..36c38597a070 100644
  	/* sunxi_mmc_clk_set_phase expects the actual card clock rate */
  	ret = sunxi_mmc_clk_set_phase(host, ios, rate);
  	if (ret)
-@@ -957,18 +980,40 @@ static void sunxi_mmc_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
+@@ -957,18 +980,40 @@
  static int sunxi_mmc_volt_switch(struct mmc_host *mmc, struct mmc_ios *ios)
  {
  	int ret;
@@ -120,7 +119,7 @@ index 8dbcff53a631..36c38597a070 100644
  }
  
  static void sunxi_mmc_enable_sdio_irq(struct mmc_host *mmc, int enable)
-@@ -1242,10 +1287,28 @@ static int sunxi_mmc_enable(struct sunxi_mmc_host *host)
+@@ -1242,10 +1287,28 @@
  		goto error_assert_reset;
  	}
  
@@ -150,7 +149,7 @@ index 8dbcff53a631..36c38597a070 100644
  	}
  
  	ret = clk_prepare_enable(host->clk_output);
-@@ -1276,6 +1339,12 @@ static int sunxi_mmc_enable(struct sunxi_mmc_host *host)
+@@ -1276,6 +1339,12 @@
  	clk_disable_unprepare(host->clk_output);
  error_disable_clk_mmc:
  	clk_disable_unprepare(host->clk_mmc);
@@ -163,7 +162,7 @@ index 8dbcff53a631..36c38597a070 100644
  error_disable_clk_ahb:
  	clk_disable_unprepare(host->clk_ahb);
  error_assert_reset:
-@@ -1291,6 +1360,9 @@ static void sunxi_mmc_disable(struct sunxi_mmc_host *host)
+@@ -1291,6 +1360,9 @@
  	clk_disable_unprepare(host->clk_sample);
  	clk_disable_unprepare(host->clk_output);
  	clk_disable_unprepare(host->clk_mmc);
@@ -173,10 +172,18 @@ index 8dbcff53a631..36c38597a070 100644
  	clk_disable_unprepare(host->clk_ahb);
  
  	if (!IS_ERR(host->reset))
-@@ -1310,6 +1382,18 @@ static int sunxi_mmc_resource_request(struct sunxi_mmc_host *host,
+@@ -1310,6 +1382,26 @@
  	if (ret)
  		return ret;
  
++	/* If no vmmc regulator is supplied in DT (e.g. WiFi SDIO whose power
++	 * is managed by an out-of-band rfkill driver), provide default 3.3V/1.8V
++	 * OCR mask so mmc_select_voltage() does not reject the card with
++	 * "no support for card's volts".
++	 */
++	if (!host->mmc->ocr_avail)
++		host->mmc->ocr_avail = MMC_VDD_32_33 | MMC_VDD_33_34 | MMC_VDD_165_195;
++
 +	host->pinctrl = devm_pinctrl_get(&pdev->dev);
 +	if (IS_ERR(host->pinctrl))
 +		dev_warn(&pdev->dev, "Could not get pinctrl, check if needed\n");
@@ -192,7 +199,7 @@ index 8dbcff53a631..36c38597a070 100644
  	host->reg_base = devm_platform_ioremap_resource(pdev, 0);
  	if (IS_ERR(host->reg_base))
  		return PTR_ERR(host->reg_base);
-@@ -1340,6 +1424,10 @@ static int sunxi_mmc_resource_request(struct sunxi_mmc_host *host,
+@@ -1340,6 +1432,10 @@
  		}
  	}
  
@@ -203,7 +210,23 @@ index 8dbcff53a631..36c38597a070 100644
  	host->reset = devm_reset_control_get_optional_exclusive(&pdev->dev,
  								"ahb");
  	if (PTR_ERR(host->reset) == -EPROBE_DEFER)
-@@ -1384,13 +1472,16 @@ static int sunxi_mmc_probe(struct platform_device *pdev)
+@@ -1355,13 +1451,8 @@
+ 		goto error_disable_mmc;
+ 	}
+ 
+-	ret = devm_request_threaded_irq(&pdev->dev, host->irq, sunxi_mmc_irq,
+-					sunxi_mmc_handle_manual_stop, 0,
+-					"sunxi-mmc", host);
+-	if (ret)
+-		goto error_disable_mmc;
+-
+-	return 0;
++	return devm_request_threaded_irq(&pdev->dev, host->irq, sunxi_mmc_irq,
++			sunxi_mmc_handle_manual_stop, 0, "sunxi-mmc", host);
+ 
+ error_disable_mmc:
+ 	sunxi_mmc_disable(host);
+@@ -1389,15 +1480,16 @@
  	if (ret)
  		return ret;
  
@@ -212,16 +235,21 @@ index 8dbcff53a631..36c38597a070 100644
 +	pdev->dev.dma_mask = &pdev->dev.coherent_dma_mask;
 +	host->sg_cpu = dma_alloc_coherent(&pdev->dev, PAGE_SIZE * 2,
  					  &host->sg_dma, GFP_KERNEL);
- 	if (!host->sg_cpu)
- 		return dev_err_probe(&pdev->dev, -ENOMEM,
- 				     "Failed to allocate DMA descriptor mem\n");
+-	if (!host->sg_cpu) {
+-		ret = dev_err_probe(&pdev->dev, -ENOMEM,
+-				    "Failed to allocate DMA descriptor mem\n");
+-		goto error_disable_mmc;
+-	}
++	if (!host->sg_cpu)
++		return dev_err_probe(&pdev->dev, -ENOMEM,
++				     "Failed to allocate DMA descriptor mem\n");
  
  	if (host->cfg->ccu_has_timings_switch) {
 +#ifdef CONFIG_SUNXI_CCU
  		/*
  		 * Supports both old and new timing modes.
  		 * Try setting the clk to new timing mode.
-@@ -1399,6 +1490,7 @@ static int sunxi_mmc_probe(struct platform_device *pdev)
+@@ -1406,6 +1498,7 @@
  
  		/* And check the result */
  		ret = sunxi_ccu_get_mmc_timing_mode(host->clk_mmc);
@@ -229,7 +257,7 @@ index 8dbcff53a631..36c38597a070 100644
  		if (ret < 0) {
  			/*
  			 * For whatever reason we were not able to get
-@@ -1417,14 +1509,14 @@ static int sunxi_mmc_probe(struct platform_device *pdev)
+@@ -1424,14 +1517,14 @@
  	mmc->ops		= &sunxi_mmc_ops;
  	mmc->max_blk_count	= 8192;
  	mmc->max_blk_size	= 4096;
@@ -246,16 +274,38 @@ index 8dbcff53a631..36c38597a070 100644
  
  	/*
  	 * Some H5 devices do not have signal traces precise enough to
-@@ -1477,7 +1569,7 @@ static int sunxi_mmc_probe(struct platform_device *pdev)
+@@ -1469,13 +1562,11 @@
+ 		goto error_free_dma;
+ 
+ 	pm_runtime_set_active(&pdev->dev);
+-	pm_runtime_set_autosuspend_delay(&pdev->dev, 50);
+-	pm_runtime_use_autosuspend(&pdev->dev);
+-	pm_runtime_enable(&pdev->dev);
++	pm_runtime_forbid(&pdev->dev);
+ 
+ 	ret = mmc_add_host(mmc);
+ 	if (ret)
+-		goto error_disable_rpm;
++		goto error_free_dma;
+ 
+ 	dev_info(&pdev->dev, "initialized, max. request size: %u KB%s\n",
+ 		 mmc->max_req_size >> 10,
+@@ -1483,13 +1574,8 @@
+ 
  	return 0;
  
+-error_disable_rpm:
+-	pm_runtime_disable(&pdev->dev);
  error_free_dma:
 -	dma_free_coherent(&pdev->dev, PAGE_SIZE, host->sg_cpu, host->sg_dma);
+-error_disable_mmc:
+-	disable_irq(host->irq);
+-	sunxi_mmc_disable(host);
 +	dma_free_coherent(&pdev->dev, PAGE_SIZE * 2, host->sg_cpu, host->sg_dma);
  	return ret;
  }
  
-@@ -1492,7 +1584,7 @@ static void sunxi_mmc_remove(struct platform_device *pdev)
+@@ -1504,7 +1590,7 @@
  		disable_irq(host->irq);
  		sunxi_mmc_disable(host);
  	}
@@ -264,3 +314,23 @@ index 8dbcff53a631..36c38597a070 100644
  }
  
  static int sunxi_mmc_runtime_resume(struct device *dev)
+@@ -1527,18 +1613,7 @@
+ 
+ static int sunxi_mmc_runtime_suspend(struct device *dev)
+ {
+-	struct mmc_host	*mmc = dev_get_drvdata(dev);
+-	struct sunxi_mmc_host *host = mmc_priv(mmc);
+-
+-	/*
+-	 * When clocks are off, it's possible receiving
+-	 * fake interrupts, which will stall the system.
+-	 * Disabling the irq  will prevent this.
+-	 */
+-	disable_irq(host->irq);
+-	sunxi_mmc_reset_host(host);
+-	sunxi_mmc_disable(host);
+-
++	pr_info("[MMC-PM] runtime_suspend called for %s - keeping storage and MBUS active\n", dev_name(dev));
+ 	return 0;
+ }
+ 
