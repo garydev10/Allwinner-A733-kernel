@@ -1,6 +1,9 @@
 name: Build Arch Linux ARM Images (Latest)
 
 on:
+  schedule:
+    # Daily Arch Linux ARM releases at 20:00 UTC (staggered 6h after BPI-M8)
+    - cron: '0 20 * * *'
   workflow_dispatch:
     inputs:
       board:
@@ -34,7 +37,7 @@ jobs:
     steps:
       - id: set-matrix
         run: |
-          if [ "${{ inputs.board }}" = "all" ]; then
+          if [ "${{ inputs.board || 'all' }}" = "all" ]; then
             echo 'boards=["radxa-a7a","radxa-a7s","bananapi-m8"]' >> "$GITHUB_OUTPUT"
           else
             echo 'boards=["${{ inputs.board }}"]' >> "$GITHUB_OUTPUT"
@@ -44,6 +47,7 @@ jobs:
     needs: prepare-matrix
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         board: ${{ fromJson(needs.prepare-matrix.outputs.boards) }}
     name: Build Arch Linux ARM (${{ matrix.board }})
@@ -134,7 +138,7 @@ jobs:
         run: bash ./scripts/ci-build-arch-image.sh
 
       - name: Publish Arch Linux ARM Release for ${{ steps.boardcfg.outputs.name }}
-        if: ${{ inputs.publish_release }}
+        if: ${{ github.event_name == 'schedule' || inputs.publish_release }}
         uses: softprops/action-gh-release@v2
         with:
           name: ${{ steps.boardcfg.outputs.name }} (Arch Linux ARM Latest)

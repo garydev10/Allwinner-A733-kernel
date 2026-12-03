@@ -1,6 +1,9 @@
 name: Build Radxa Cubie A7A Image
 
 on:
+  schedule:
+    # Daily Radxa Cubie A7A release at 02:00 UTC (staggered 6h apart)
+    - cron: '0 2 * * *'
   workflow_dispatch:
     inputs:
       release:
@@ -36,7 +39,7 @@ permissions:
 
 jobs:
   build-radxa-a7a:
-    name: Build Radxa Cubie A7A (${{ inputs.release }} ${{ inputs.flavour }})
+    name: Build Radxa Cubie A7A (${{ inputs.release || 'trixie' }} ${{ inputs.flavour || 'minimal' }})
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -84,7 +87,7 @@ jobs:
           BUILD_MINIMAL="no"
           BUILD_DESKTOP="no"
           DESKTOP_ENV_ARGS=""
-          case "${{ inputs.flavour }}" in
+          case "${{ inputs.flavour || 'minimal' }}" in
             minimal) BUILD_MINIMAL="yes" ;;
             server) ;;
             desktop-xfce)
@@ -98,7 +101,7 @@ jobs:
             BOARD=orangepi4pro \
             BRANCH=next \
             BUILD_OPT=image \
-            RELEASE=${{ inputs.release }} \
+            RELEASE=${{ inputs.release || 'trixie' }} \
             BUILD_MINIMAL=${BUILD_MINIMAL} \
             BUILD_DESKTOP=${BUILD_DESKTOP} \
             ${DESKTOP_ENV_ARGS}
@@ -114,16 +117,16 @@ jobs:
           ENV_FILE: radxaEnv.txt
           RELEASE_FILE: radxa-release
           MOTD_FILE: 10-radxa-header
-          RELEASE: ${{ inputs.release }}
-          FLAVOUR: ${{ inputs.flavour }}
+          RELEASE: ${{ inputs.release || 'trixie' }}
+          FLAVOUR: ${{ inputs.flavour || 'minimal' }}
         run: bash ./scripts/ci-customize-image.sh
 
       - name: Publish Radxa Cubie A7A GitHub Release
-        if: ${{ inputs.publish_release }}
+        if: ${{ github.event_name == 'schedule' || inputs.publish_release }}
         uses: softprops/action-gh-release@v2
         with:
-          name: Radxa Cubie A7A (${{ inputs.release }} ${{ inputs.flavour }})
-          tag_name: ${{ inputs.tag_name || format('radxa-cubie-a7a-{0}-{1}', inputs.release, inputs.flavour) }}
+          name: Radxa Cubie A7A (${{ inputs.release || 'trixie' }} ${{ inputs.flavour || 'minimal' }})
+          tag_name: ${{ inputs.tag_name || format('radxa-cubie-a7a-{0}-{1}', (inputs.release || 'trixie'), (inputs.flavour || 'minimal')) }}
           files: |
             *.img.xz
             *.img.xz.sha256
