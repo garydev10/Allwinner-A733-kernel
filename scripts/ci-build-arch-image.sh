@@ -178,7 +178,7 @@ sudo tee "$MNT/etc/motd" >/dev/null << MOTD_EOF
 
 MOTD_EOF
 
-printf "Arch Linux ARM [%s / Linux %s] \\n \\l\n\n" "$BOARD_NAME" "$KVER_FULL" | sudo tee "$MNT/etc/issue" >/dev/null
+printf "A733-AllWinner - %s (Arch Linux ARM / Linux %s) \\n \\l\n\n" "$BOARD_NAME" "$KVER_FULL" | sudo tee "$MNT/etc/issue" >/dev/null
 
 sudo tee "$MNT/usr/local/bin/arch-firstboot.sh" >/dev/null << FB_EOF
 #!/bin/bash

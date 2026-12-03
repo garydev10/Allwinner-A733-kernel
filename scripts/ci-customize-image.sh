@@ -195,12 +195,15 @@ IMAGE_TYPE=${FLAVOUR}
 ARCH=arm64
 REL_EOF
 
-if [ -f "$MNT/etc/os-release" ]; then
-  sudo sed -i "s/^PRETTY_NAME=\"\(.*\)\"/PRETTY_NAME=\"${BOARD_NAME} (\1)\"/" "$MNT/etc/os-release"
-fi
+sudo rm -rf "$MNT/etc/issue.d/"* "$MNT/usr/lib/issue.d/"* "$MNT/etc/init.d/"*orangepi* 2>/dev/null || true
+for osrel in "$MNT/etc/os-release" "$MNT/usr/lib/os-release"; do
+  if [ -f "$osrel" ]; then
+    sudo sed -i -E "s/^PRETTY_NAME=.*/PRETTY_NAME=\"A733-AllWinner (${BOARD_NAME} - ${RELEASE} ${FLAVOUR})\"/" "$osrel"
+  fi
+done
 
-printf "%s (%s %s) \\n \\l\n\n" "$BOARD_NAME" "$RELEASE" "$FLAVOUR" | sudo tee "$MNT/etc/issue" >/dev/null
-sudo cp -f "$MNT/etc/issue" "$MNT/etc/issue.net"
+printf "A733-AllWinner - %s (%s %s) \\n \\l\n\n" "$BOARD_NAME" "$RELEASE" "$FLAVOUR" | sudo tee "$MNT/etc/issue" >/dev/null
+printf "A733-AllWinner - %s (%s %s)\n" "$BOARD_NAME" "$RELEASE" "$FLAVOUR" | sudo tee "$MNT/etc/issue.net" >/dev/null
 
 if [ -f "boards/${BOARD_DIR}/${MOTD_FILE}" ]; then
   sudo cp -f "boards/${BOARD_DIR}/${MOTD_FILE}" "$MNT/etc/update-motd.d/${MOTD_FILE}"
