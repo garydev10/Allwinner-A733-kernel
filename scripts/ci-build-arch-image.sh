@@ -151,7 +151,7 @@ label ${BOARD_HOST}-arch
       menu label Arch Linux ARM - Linux ${KVER_FULL} (${BOARD_NAME})
       linux /boot/${VMLINUX_BASE}
       fdt /boot/board.dtb
-      append root=${ROOT_DEV} rootfstype=ext4 rootwait rootdelay=1 earlycon=uart8250,mmio32,0x02500000 console=tty2 console=ttyS0,115200 loglevel=0 quiet vt.global_cursor_default=0 log_buf_len=4M cma=256M swiotlb=65536 cpuidle.off=1 nohz=off net.ifnames=0 regulator_ignore_unused clk_ignore_unused deferred_probe_timeout=5 panic=10
+      append root=${ROOT_DEV} rootwait earlycon=uart8250,mmio32,0x02500000 console=ttyS0,115200 console=tty2 loglevel=0 quiet vt.global_cursor_default=0 cma=256M cpuidle.off=1 nohz=off regulator_ignore_unused clk_ignore_unused
 EXT_EOF
 
 # System identity, networking, fstab & firstboot

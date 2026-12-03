@@ -1,0 +1,107 @@
+--- a/arch/arm64/boot/dts/allwinner/sun60i-a733-orangepi-4-pro.dts
++++ b/arch/arm64/boot/dts/allwinner/sun60i-a733-orangepi-4-pro.dts
+@@ -1507,6 +1507,8 @@
+ };
+ 
+ &mmc1 {
++	vmmc-supply = <&reg_dldo2>;
++	non-removable;
+ 	bus-width = <4>;
+ 	no-mmc;
+ 	no-sd;
+@@ -1559,7 +1561,7 @@
+ // 	usb_detect_type = <0x1>;
+ // #endif
+ 	usb_detect_type = <0x1>;
+-	usb_detect_mode = <0x2>;
++	usb_detect_mode = <0x0>;
+ 	usb_id_gpio;
+ 	//enable-active-high;
+ 	usb_det_vbus_gpio = "axp_ctrl";
+@@ -1725,6 +1727,9 @@
+ 		touchscreen-swapped-x-y;
+ 		touchscreen-size-x = <1280>;
+ 		touchscreen-size-y = <800>;
++		/* No LCD/touch module is fitted: the GT9271 never answers and the
++		 * probe only fails with I2C errors. Re-enable with the panel. */
++		status = "disabled";
+ 	};
+ };
+ 
+@@ -1795,7 +1800,8 @@
+ 	pmu1: pmu@34 {
+ 		compatible = "x-powers,axp515";
+ 		reg = <0x34>;
+-		status = "okay";
++		/* OPi4Pro: AXP515 (battery/BMU) not populated; I2C 0x34 does not ACK */
++		status = "disabled";
+ 		interrupts = <0 IRQ_TYPE_LEVEL_LOW>;
+ 		interrupt-parent = <&nmi_intc>;
+ 		x-powers,drive-vbus-en;
+@@ -2104,9 +2110,11 @@
+ 			};
+ 			reg_bldo5: bldo5 {
+ 				regulator-name = "axp8191-bldo5";
+-				regulator-min-microvolt = <500000>;
+-				regulator-max-microvolt = <3400000>;
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <1800000>;
+ 				regulator-enable-ramp-delay = <1000>;
++				regulator-boot-on;
++				regulator-always-on;
+ 			};
+ 			reg_cldo1: cldo1 {
+ 				regulator-name = "axp8191-cldo1";
+@@ -2667,20 +2675,14 @@
+ 
+ &rfkill {
+ 	compatible = "allwinner,sunxi-rfkill";
+-	chip_en;
+-	power_en;
+-	pinctrl-0;
+-	pinctrl-names;
+ 	status = "okay";
+ 
+ 	/* wlan session */
+ 	wlan {
+ 		compatible    = "allwinner,sunxi-wlan";
+-		clocks;
+-		clock-names;
++		wlan_busnum   = <0x1>;
+ 		wlan_power    = "axp8191-bldo5", "axp8191-cldo1"; /* vcc-pg/vcc-pm */
+ 		wlan_power_vol= <1800000>, <1800000>;
+-		wlan_busnum   = <0x1>;
+ 		wlan_regon    = <&r_pio PM 1 GPIO_ACTIVE_HIGH>;
+ 		wlan_hostwake = <&r_pio PM 0 GPIO_ACTIVE_HIGH>;
+ 		wakeup-source;
+@@ -2689,8 +2691,6 @@
+ 	/* bt session */
+ 	bt {
+ 		compatible    = "allwinner,sunxi-bt";
+-		clocks;
+-		clock-names;
+ 		bt_power    = "axp8191-bldo5", "axp8191-cldo1"; /* vcc-wifi/vcc-pg/vcc-pm */
+ 		bt_power_vol= <1800000>, <1800000>;
+ 		bt_rst_n      = <&r_pio PM 2 GPIO_ACTIVE_LOW>;
+@@ -2783,7 +2783,11 @@
+                   "SPK", "LINEOUTRN_PIN",
+                   "HPOUTL", "HPOUTL_PIN",
+                   "HPOUTR", "HPOUTR_PIN";
+-    status        = "okay";
++    /* OPi 4 Pro: the AC101 codec is not populated and i2s0_plat is disabled,
++     * so this machine's DAI link can never resolve (simple_dai_link_of fails
++     * and the card defers forever). Working audio is ES8388 on i2s4 and HDMI
++     * on i2s3. */
++    status        = "disabled";
+     i2s0_cpu: soundcard-mach,cpu {
+         sound-dai = <&i2s0_plat>;
+         /* note: pll freq = 24.576M or 22.5792M * pll-fs */
+@@ -3834,3 +3838,8 @@
+ &mmc2 {
+ 	status = "disabled";
+ };
++
++/* PowerVR BXM-4-64: enabled for mainline powervr.ko */
++&gpu {
++	status = "okay";
++};

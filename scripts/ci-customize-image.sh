@@ -151,7 +151,7 @@ label ${BOARD_HOST}-default
       linux /boot/${VMLINUX_BASE}
 ${INITRD_LINE}
       fdt /boot/board.dtb
-      append root=${ROOT_DEV} rootfstype=ext4 rootwait rootdelay=1 earlycon=uart8250,mmio32,0x02500000 console=tty2 console=ttyS0,115200 loglevel=0 ${EXTRA_KERNEL_ARGS} swiotlb=65536 clk_ignore_unused
+      append root=${ROOT_DEV} rootwait earlycon=uart8250,mmio32,0x02500000 console=ttyS0,115200 console=tty2 loglevel=0 ${EXTRA_KERNEL_ARGS}
 EXT_EOF
   # Also ensure uImage uses arm64 architecture header for boot.scr fallback
   sudo mkimage -A arm64 -O linux -T kernel -C none -a 0x41000000 -e 0x41000000 -n "Linux-${KVER_RAW}" -d "$VMLINUX_PATH" "$MNT/boot/uImage" >/dev/null

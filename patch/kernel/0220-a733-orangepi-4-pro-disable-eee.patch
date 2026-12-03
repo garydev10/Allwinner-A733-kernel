@@ -1,0 +1,16 @@
+diff --git a/arch/arm64/boot/dts/allwinner/sun60i-a733-orangepi-4-pro.dts b/arch/arm64/boot/dts/allwinner/sun60i-a733-orangepi-4-pro.dts
+--- a/arch/arm64/boot/dts/allwinner/sun60i-a733-orangepi-4-pro.dts
++++ b/arch/arm64/boot/dts/allwinner/sun60i-a733-orangepi-4-pro.dts
+@@ -3022,6 +3022,12 @@
+ 
+ &gmac0_phy0 {
+ 	//compatible = "ethernet-phy-id7b74.4412";
++	/* The YT8531's EEE/LPI does not work reliably on this board: with EEE
++	 * negotiated the link reports 1Gbps/Full but drops almost every packet
++	 * (and the LPI wake-up corrupts frames).  Never advertise EEE.
++	 */
++	eee-broken-100tx;
++	eee-broken-1000t;
+ 	reset-gpios;// = <&pio PH 16 GPIO_ACTIVE_LOW>;
+ 	//reset-assert-us = <100000>;
+ 	//reset-deassert-us = <3500000>;
