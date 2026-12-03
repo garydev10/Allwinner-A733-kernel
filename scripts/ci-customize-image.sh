@@ -169,12 +169,45 @@ if [ -f "$MNT/boot/boot.cmd" ]; then
   sudo mkimage -C none -A arm64 -T script -d "$MNT/boot/boot.cmd" "$MNT/boot/boot.scr"
 fi
 
-# 3. Full branding cleanup & board identity
+# 3. Full branding cleanup, A733-AllWinner rebranding & board identity
 sudo rm -f "$MNT/etc/orangepi"* "$MNT/etc/motd" "$MNT/etc/legal" \
-  "$MNT/etc/profile.d/"*orangepi* "$MNT/etc/default/orangepi"* \
-  "$MNT/etc/update-motd.d/"*orangepi* "$MNT/etc/update-motd.d/"*radxa* "$MNT/etc/update-motd.d/"*bananapi* \
-  "$MNT/etc/systemd/system/"*orangepi* "$MNT/etc/systemd/system/"*/*.wants/*orangepi* \
-  "$MNT/lib/systemd/system/"*orangepi* "$MNT/usr/lib/systemd/system/"*orangepi* 2>/dev/null || true
+  "$MNT/etc/profile.d/"*orangepi* \
+  "$MNT/etc/update-motd.d/"*orangepi* "$MNT/etc/update-motd.d/"*radxa* "$MNT/etc/update-motd.d/"*bananapi* 2>/dev/null || true
+
+# Rename /etc/cron.d, /etc/cron.daily, and /etc/apt/apt.conf.d orangepi-* files to a733-allwinner-*
+for f in "$MNT/etc/cron.d/"*orangepi* "$MNT/etc/cron.daily/"*orangepi* "$MNT/etc/apt/apt.conf.d/"*orangepi*; do
+  [ -e "$f" ] || continue
+  new_f="$(dirname "$f")/$(basename "$f" | sed 's/orangepi/a733-allwinner/g')"
+  sudo mv -f "$f" "$new_f"
+  sudo sed -i 's/Orange Pi/A733-AllWinner/gi' "$new_f" 2>/dev/null || true
+done
+
+# Remove legacy orangepi firstrun/resize services (replaced by sbc-onboarding & sbc-resize-filesystem)
+for legacy_svc in orangepi-resize-filesystem.service orangepi-firstrun.service orangepi-firstrun-config.service; do
+  sudo rm -f "$MNT/etc/systemd/system/"*".wants/$legacy_svc"     "$MNT/etc/systemd/system/$legacy_svc"     "$MNT/lib/systemd/system/$legacy_svc"     "$MNT/usr/lib/systemd/system/$legacy_svc" 2>/dev/null || true
+done
+
+# Rename remaining orangepi-* services to a733-allwinner-*.service
+for svc_base in hardware-optimize hardware-monitor zram-config ramlog; do
+  old_svc="orangepi-${svc_base}.service"
+  new_svc="a733-allwinner-${svc_base}.service"
+  for sdir in "$MNT/etc/systemd/system" "$MNT/lib/systemd/system" "$MNT/usr/lib/systemd/system"; do
+    if [ -f "$sdir/$old_svc" ] && [ ! -L "$sdir/$old_svc" ]; then
+      sudo mv -f "$sdir/$old_svc" "$sdir/$new_svc"
+      sudo sed -i -E 's/^Description=.*/Description=A733-AllWinner '"${svc_base}"'/' "$sdir/$new_svc" 2>/dev/null || true
+    fi
+  done
+  for wants_link in "$MNT/etc/systemd/system/"*".wants/$old_svc"; do
+    [ -L "$wants_link" ] || [ -e "$wants_link" ] || continue
+    wants_dir="$(dirname "$wants_link")"
+    target="$(readlink "$wants_link" 2>/dev/null || true)"
+    sudo rm -f "$wants_link"
+    if [ -n "$target" ]; then
+      new_target="$(echo "$target" | sed "s/$old_svc/$new_svc/g")"
+      sudo ln -sf "$new_target" "$wants_dir/$new_svc"
+    fi
+  done
+done
 sudo touch "$MNT/etc/motd"
 
 echo "$BOARD_HOST" | sudo tee "$MNT/etc/hostname" >/dev/null
