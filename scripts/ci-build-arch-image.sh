@@ -247,6 +247,17 @@ WantedBy=sysinit.target
 SVC_EOF
 sudo mkdir -p "$MNT/etc/systemd/system/sysinit.target.wants" "$MNT/etc/systemd/system/getty@tty1.service.d"
 sudo ln -sf /etc/systemd/system/plymouth-bootsplash.service "$MNT/etc/systemd/system/sysinit.target.wants/plymouth-bootsplash.service"
+sudo tee "$MNT/etc/systemd/system/plymouth-quit.service" >/dev/null << PQ_EOF
+[Unit]
+Description=Terminate Framebuffer Boot Splash
+After=rc-local.service systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+ExecStart=-/bin/touch /run/bootsplash-stop
+ExecStart=-/bin/systemctl --no-block stop plymouth-bootsplash.service
+RemainAfterExit=yes
+PQ_EOF
 sudo tee "$MNT/etc/systemd/system/getty@tty1.service.d/override.conf" >/dev/null << TTY_EOF
 [Unit]
 Description=${BOARD_NAME} Interactive Console

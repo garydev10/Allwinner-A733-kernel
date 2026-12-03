@@ -296,6 +296,17 @@ sudo mkdir -p "$MNT/etc/systemd/system/sysinit.target.wants"
 sudo ln -sf /etc/systemd/system/plymouth-bootsplash.service "$MNT/etc/systemd/system/sysinit.target.wants/plymouth-bootsplash.service"
 sudo ln -sf /dev/null "$MNT/etc/systemd/system/plymouth-quit-wait.service"
 sudo ln -sf /dev/null "$MNT/etc/systemd/system/plymouth-start.service"
+sudo tee "$MNT/etc/systemd/system/plymouth-quit.service" >/dev/null << PQ_EOF
+[Unit]
+Description=Terminate Framebuffer Boot Splash
+After=rc-local.service systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+ExecStart=-/bin/touch /run/bootsplash-stop
+ExecStart=-/bin/systemctl --no-block stop plymouth-bootsplash.service
+RemainAfterExit=yes
+PQ_EOF
 
 sudo mkdir -p "$MNT/etc/systemd/system/getty@tty1.service.d" "$MNT/etc/systemd/system/getty.target.wants"
 sudo ln -sf /lib/systemd/system/getty@.service "$MNT/etc/systemd/system/getty.target.wants/getty@tty1.service"
