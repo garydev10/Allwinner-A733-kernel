@@ -1,0 +1,149 @@
+name: Build Arch Linux ARM Images (Latest)
+
+on:
+  workflow_dispatch:
+    inputs:
+      board:
+        description: "Target Board"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - radxa-a7a
+          - radxa-a7s
+          - bananapi-m8
+      tag_name:
+        description: "Release tag (auto-generated per board if empty)"
+        required: false
+        default: ""
+      publish_release:
+        description: "Publish to GitHub Releases"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-matrix:
+    runs-on: ubuntu-24.04
+    outputs:
+      boards: ${{ steps.set-matrix.outputs.boards }}
+    steps:
+      - id: set-matrix
+        run: |
+          if [ "${{ inputs.board }}" = "all" ]; then
+            echo 'boards=["radxa-a7a","radxa-a7s","bananapi-m8"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'boards=["${{ inputs.board }}"]' >> "$GITHUB_OUTPUT"
+          fi
+
+  build-archlinux:
+    needs: prepare-matrix
+    strategy:
+      fail-fast: false
+      matrix:
+        board: ${{ fromJson(needs.prepare-matrix.outputs.boards) }}
+    name: Build Arch Linux ARM (${{ matrix.board }})
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve board configuration
+        id: boardcfg
+        run: |
+          case "${{ matrix.board }}" in
+            radxa-a7a)
+              echo "dir=radxa-a7a" >> "$GITHUB_OUTPUT"
+              echo "name=Radxa Cubie A7A" >> "$GITHUB_OUTPUT"
+              echo "host=radxa-cubie-a7a" >> "$GITHUB_OUTPUT"
+              echo "defconfig=radxa-cubie-a7a_defconfig" >> "$GITHUB_OUTPUT"
+              echo "dtb=sun60i-a733-cubie-a7a.dtb" >> "$GITHUB_OUTPUT"
+              echo "prefix=Radxa-Cubie-A7A" >> "$GITHUB_OUTPUT"
+              ;;
+            radxa-a7s)
+              echo "dir=radxa-a7s" >> "$GITHUB_OUTPUT"
+              echo "name=Radxa Cubie A7S" >> "$GITHUB_OUTPUT"
+              echo "host=radxa-cubie-a7s" >> "$GITHUB_OUTPUT"
+              echo "defconfig=radxa-cubie-a7s_defconfig" >> "$GITHUB_OUTPUT"
+              echo "dtb=sun60i-a733-cubie-a7s.dtb" >> "$GITHUB_OUTPUT"
+              echo "prefix=Radxa-Cubie-A7S" >> "$GITHUB_OUTPUT"
+              ;;
+            bananapi-m8)
+              echo "dir=bananapi-m8" >> "$GITHUB_OUTPUT"
+              echo "name=Banana Pi BPI-M8" >> "$GITHUB_OUTPUT"
+              echo "host=bananapi-m8" >> "$GITHUB_OUTPUT"
+              echo "defconfig=bananapi-m8_defconfig" >> "$GITHUB_OUTPUT"
+              echo "dtb=sun60i-a733-bananapi-m8.dtb" >> "$GITHUB_OUTPUT"
+              echo "prefix=Banana-Pi-BPI-M8" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force 2>/dev/null || true
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git make gcc g++ gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            bison flex bc libssl-dev libncurses-dev libelf-dev \
+            libarchive-tools u-boot-tools rsync cpio kmod parted dosfstools fdisk \
+            xz-utils curl wget zstd pigz python3 device-tree-compiler dialog \
+            lzop libyaml-dev pkg-config swig python3-dev
+
+      - name: Clone base harness
+        run: |
+          git clone --depth 1 https://github.com/orangepi-xunlong/orangepi-build.git orangepi-build
+
+      - name: Build ${{ steps.boardcfg.outputs.name }} U-Boot Mainline Framebuffer
+        run: |
+          BL31_BIN="$(pwd)/boards/${{ steps.boardcfg.outputs.dir }}/bootloader/mainline-uboot/bl31.bin"
+          test -f "$BL31_BIN"
+          cd u-boot-mainline-framebuffer
+          make ARCH=arm CROSS_COMPILE=aarch64-linux-gnu- ${{ steps.boardcfg.outputs.defconfig }}
+          make ARCH=arm CROSS_COMPILE=aarch64-linux-gnu- BL31="$BL31_BIN" -j$(nproc)
+
+      - name: Build Latest Linux 6.18 Kernel, Modules & Boot0/TOC1
+        run: |
+          git -C orangepi-build apply ../patch/orangepi-build.patch || true
+          mkdir -p orangepi-build/external/patch/kernel/sun60iw2-next
+          cp -f patch/*.patch orangepi-build/external/patch/kernel/sun60iw2-next/ 2>/dev/null || true
+          rm -f orangepi-build/external/patch/kernel/sun60iw2-next/{orangepi-build.patch,mesa-*.patch,*uboot*.patch,0004-sunxi-drm-edp*.patch,01*-dp-*.patch,0001-axp8191*.patch,0230-*.patch}
+          mkdir -p orangepi-build/external/patch/kernel/sun60iw2-next-bsp
+          cp -f patch/bsp/*.patch orangepi-build/external/patch/kernel/sun60iw2-next-bsp/ 2>/dev/null || true
+          mkdir -p orangepi-build/external/config/kernel
+          cp -f a733-allwinner-kernel/config/a733_linux6.18_defconfig orangepi-build/external/config/kernel/linux-sun60iw2-next-a733.config
+
+          cd orangepi-build
+          sudo ./build.sh BOARD=orangepi4pro BRANCH=next BUILD_OPT=u-boot
+          sudo ./build.sh BOARD=orangepi4pro BRANCH=next BUILD_OPT=kernel
+
+      - name: Build Arch Linux ARM Image for ${{ steps.boardcfg.outputs.name }}
+        env:
+          BOARD_DIR: ${{ steps.boardcfg.outputs.dir }}
+          BOARD_NAME: ${{ steps.boardcfg.outputs.name }}
+          BOARD_HOST: ${{ steps.boardcfg.outputs.host }}
+          DTB_NAME: ${{ steps.boardcfg.outputs.dtb }}
+          IMG_PREFIX: ${{ steps.boardcfg.outputs.prefix }}
+        run: bash ./scripts/ci-build-arch-image.sh
+
+      - name: Publish Arch Linux ARM Release for ${{ steps.boardcfg.outputs.name }}
+        if: ${{ inputs.publish_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ steps.boardcfg.outputs.name }} (Arch Linux ARM Latest)
+          tag_name: ${{ inputs.tag_name || format('{0}-archlinux-latest', matrix.board) }}
+          files: |
+            *.img.xz
+            *.img.xz.sha256
+            *-modules.tar.xz
+            *-modules.tar.xz.sha256
+            linux-image-*.deb
+            linux-headers-*.deb
