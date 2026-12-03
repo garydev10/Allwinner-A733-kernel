@@ -45,10 +45,34 @@ if [ -f /etc/os-release ]; then
   OS_CODENAME="${VERSION_CODENAME:-noble}"
 fi
 
-# Detect Primary Non-Root User
-TARGET_USER="$(id -un 1000 2>/dev/null || true)"
-if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = "root" ]; then
-  TARGET_USER="$(grep -E ':(1000|1001):' /etc/passwd | cut -d: -f1 | head -n1)"
+# Ubuntu aubergine (pink/purple) whiptail palette across both Debian and Ubuntu
+export NEWT_COLORS='
+root=,magenta
+checkbox=,magenta
+entry=,magenta
+label=magenta,
+actlistbox=,magenta
+helpline=,magenta
+roottext=,magenta
+emptyscale=magenta
+disabledentry=magenta,
+'
+
+# Detect Primary Non-Root User (prefer SUDO_USER / board user over UID 1000)
+TARGET_USER=""
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && id "$SUDO_USER" >/dev/null 2>&1; then
+  TARGET_USER="$SUDO_USER"
+fi
+if [ -z "$TARGET_USER" ]; then
+  for cand in radxa bananapi alarm orangepi; do
+    if id "$cand" >/dev/null 2>&1; then
+      TARGET_USER="$cand"
+      break
+    fi
+  done
+fi
+if [ -z "$TARGET_USER" ]; then
+  TARGET_USER="$(id -un 1000 2>/dev/null || true)"
 fi
 [ -z "$TARGET_USER" ] && TARGET_USER="radxa"
 
@@ -93,8 +117,11 @@ if has_whiptail; then
       continue
     fi
 
-    echo "${TARGET_USER}:$NEW_PASS" | chpasswd
-    PASS_SUCCESS=1
+    if echo "${TARGET_USER}:${NEW_PASS}" | chpasswd; then
+      PASS_SUCCESS=1
+    else
+      whiptail --title "Error" --msgbox "Failed to update password for ${TARGET_USER}. Please try again." 8 60
+    fi
 
     if whiptail --title "Root Password Sync" --yesno "Would you also like to set the 'root' password to match this new password?" 10 65; then
       echo "root:$NEW_PASS" | chpasswd
@@ -207,8 +234,11 @@ else
       echo "[-] Passwords do not match. Please try again."
       continue
     fi
-    echo "${TARGET_USER}:$NEW_PASS" | chpasswd
-    PASS_SUCCESS=1
+    if echo "${TARGET_USER}:${NEW_PASS}" | chpasswd; then
+      PASS_SUCCESS=1
+    else
+      whiptail --title "Error" --msgbox "Failed to update password for ${TARGET_USER}. Please try again." 8 60
+    fi
 
     read -p "Set root password to match this password? [Y/n]: " SYNC_ROOT
     if [ -z "$SYNC_ROOT" ] || [ "$SYNC_ROOT" = "y" ] || [ "$SYNC_ROOT" = "Y" ]; then
