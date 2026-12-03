@@ -281,6 +281,22 @@ sudo ln -sf /dev/null "$MNT/etc/systemd/system/fstrim.service" 2>/dev/null || tr
 # 6. Strip private WireGuard config
 sudo rm -f "$MNT/etc/wireguard/wg0.conf" "$MNT/etc/systemd/system/multi-user.target.wants/wg-quick@wg0.service"
 
+# 6b. Export compiled kernel modules tarball & kernel image/headers debs
+MOD_TAR="${IMG_PREFIX}_${RELEASE}_${FLAVOUR}_linux${KVER_RAW}-modules.tar.xz"
+if [ -d "$MNT/lib/modules" ]; then
+  sudo tar -C "$MNT/lib/modules" -cJf "$MOD_TAR" .
+  sudo chown "$(id -u):$(id -g)" "$MOD_TAR"
+  sha256sum "$MOD_TAR" > "${MOD_TAR}.sha256"
+  ls -lh "$MOD_TAR" "${MOD_TAR}.sha256"
+fi
+for deb in orangepi-build/output/debs/linux-image-next-*.deb orangepi-build/output/debs/linux-headers-next-*.deb; do
+  [ -f "$deb" ] || continue
+  case "$deb" in
+    *-dbg_*) continue ;;
+  esac
+  cp -f "$deb" .
+done
+
 # 7. Unmount cleanly & compress with sudo xz
 sync
 sudo umount "$MNT"

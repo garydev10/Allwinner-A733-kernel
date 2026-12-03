@@ -128,3 +128,7 @@ jobs:
           files: |
             *.img.xz
             *.img.xz.sha256
+            *-modules.tar.xz
+            *-modules.tar.xz.sha256
+            linux-image-*.deb
+            linux-headers-*.deb
