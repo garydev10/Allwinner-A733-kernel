@@ -311,6 +311,31 @@ JUART_EOF
 sudo mkdir -p "$MNT/etc/systemd/system/multi-user.target.wants"
 sudo ln -sf /etc/systemd/system/journal-to-uart.service "$MNT/etc/systemd/system/multi-user.target.wants/journal-to-uart.service"
 
+# 5e. Build & install AIC8800D80 USB Wi-Fi 6 + Bluetooth kernel modules
+KMOD_DIR=$(find "$MNT/lib/modules" -maxdepth 1 -mindepth 1 -type d | head -n 1)
+KVER_DIR=$(basename "${KMOD_DIR:-}")
+KDIR_SYM=$(find orangepi-build/kernel -maxdepth 2 -name Module.symvers 2>/dev/null | head -n 1 || true)
+if [ -n "$KVER_DIR" ] && [ -n "$KDIR_SYM" ] && [ -d "drivers/extra/aic8800/driver/usb" ]; then
+  KDIR_SRC=$(dirname "$KDIR_SYM")
+  AIC_TMP="/tmp/aic8800_usb_build_${BOARD_DIR}"
+  rm -rf "$AIC_TMP"
+  cp -rf drivers/extra/aic8800/driver/usb "$AIC_TMP"
+  if [ -f "drivers/extra/aic8800/patches/0001-aic_btusb-free-dropped-skbs-and-stop-the-reader-spinning.patch" ]; then
+    PATCH_ABS="$(pwd)/drivers/extra/aic8800/patches/0001-aic_btusb-free-dropped-skbs-and-stop-the-reader-spinning.patch"
+    (cd "$AIC_TMP" && patch --batch -p5 < "$PATCH_ABS" 2>/dev/null || true)
+  fi
+  make -C "$KDIR_SRC" M="$AIC_TMP" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+    CONFIG_AIC_LOADFW_SUPPORT=m CONFIG_AIC8800_WLAN_SUPPORT=m \
+    CONFIG_AIC_BTUSB_SUPPORT=m CONFIG_PLATFORM_UBUNTU=y \
+    modules -j"$(nproc)"
+  sudo mkdir -p "$MNT/lib/modules/${KVER_DIR}/kernel/drivers/net/wireless/aic8800"
+  sudo install -p -m 644 "$AIC_TMP/aic_load_fw/aic_load_fw.ko" "$MNT/lib/modules/${KVER_DIR}/kernel/drivers/net/wireless/aic8800/"
+  sudo install -p -m 644 "$AIC_TMP/aic8800_fdrv/aic8800_fdrv.ko" "$MNT/lib/modules/${KVER_DIR}/kernel/drivers/net/wireless/aic8800/"
+  sudo install -p -m 644 "$AIC_TMP/aic_btusb/aic_btusb.ko" "$MNT/lib/modules/${KVER_DIR}/kernel/drivers/net/wireless/aic8800/"
+  sudo depmod -b "$MNT" "$KVER_DIR"
+  rm -rf "$AIC_TMP"
+fi
+
 # AIC8800 Wi-Fi 6 + MMC discard protection
 if [ -f "boards/${BOARD_DIR}/scripts/aic8800-start.sh" ]; then
   sudo cp -f "boards/${BOARD_DIR}/scripts/aic8800-start.sh" "$MNT/usr/local/bin/aic8800-start.sh"
