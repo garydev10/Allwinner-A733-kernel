@@ -262,6 +262,44 @@ Restart=always
 RestartSec=1
 TTY_EOF
 
+# PowerVR GPU firmware (BXM-4-64)
+if [ -d "firmware/powervr" ]; then
+  sudo mkdir -p "$MNT/lib/firmware/powervr"
+  sudo cp -rf firmware/powervr/* "$MNT/lib/firmware/powervr/"
+fi
+
+# Full journal + systemd output on UART (ttyS0)
+sudo rm -rf "$MNT/etc/systemd/system/serial-getty@ttyS0.service.d" "$MNT/etc/systemd/system/getty.target.wants/serial-getty@ttyS0.service" 2>/dev/null || true
+sudo ln -sf /dev/null "$MNT/etc/systemd/system/serial-getty@ttyS0.service"
+sudo mkdir -p "$MNT/etc/systemd/journald.conf.d"
+sudo tee "$MNT/etc/systemd/journald.conf.d/uart.conf" >/dev/null << JOURNAL_EOF
+[Journal]
+ForwardToConsole=yes
+TTYPath=/dev/ttyS0
+MaxLevelConsole=info
+JOURNAL_EOF
+sudo tee "$MNT/etc/systemd/system/journal-to-uart.service" >/dev/null << JUART_EOF
+[Unit]
+Description=Stream Systemd Journal to UART (ttyS0)
+After=systemd-journald.service
+Wants=systemd-journald.service
+Conflicts=serial-getty@ttyS0.service
+
+[Service]
+Type=simple
+ExecStart=/bin/sh -c 'exec journalctl -af -n 50 --no-tail > /dev/ttyS0 2>&1'
+Restart=always
+RestartSec=1
+StandardInput=null
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target
+JUART_EOF
+sudo mkdir -p "$MNT/etc/systemd/system/multi-user.target.wants"
+sudo ln -sf /etc/systemd/system/journal-to-uart.service "$MNT/etc/systemd/system/multi-user.target.wants/journal-to-uart.service"
+
 # AIC8800 Wi-Fi 6 + MMC discard protection
 if [ -f "boards/${BOARD_DIR}/scripts/aic8800-start.sh" ]; then
   sudo cp -f "boards/${BOARD_DIR}/scripts/aic8800-start.sh" "$MNT/usr/local/bin/aic8800-start.sh"

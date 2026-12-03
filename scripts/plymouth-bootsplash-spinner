@@ -163,7 +163,6 @@ def main():
             running = False
             break
         if os.path.exists("/run/bootsplash-stop") or \
-           os.path.exists("/run/systemd/seats/seat0") or \
            os.path.exists("/run/systemd/units/invocation:getty@tty1.service"):
             running = False
             break

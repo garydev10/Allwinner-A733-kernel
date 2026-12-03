@@ -124,7 +124,7 @@ if [ -f "$MNT/boot/${ENV_FILE}" ]; then
   grep -q "^extraargs=" "$MNT/boot/${ENV_FILE}" || echo "extraargs=quiet vt.global_cursor_default=0" | sudo tee -a "$MNT/boot/${ENV_FILE}" >/dev/null
 fi
 
-EXTRA_KERNEL_ARGS="quiet vt.global_cursor_default=0 log_buf_len=4M cma=256M cpuidle.off=1 nohz=off net.ifnames=0 regulator_ignore_unused deferred_probe_timeout=5 panic=10"
+EXTRA_KERNEL_ARGS="quiet vt.global_cursor_default=0 cma=256M cpuidle.off=1 nohz=off net.ifnames=0 regulator_ignore_unused clk_ignore_unused"
 if [ -f "$MNT/boot/${ENV_FILE}" ]; then
   sudo sed -i "s/^extraargs=.*/extraargs=${EXTRA_KERNEL_ARGS}/" "$MNT/boot/${ENV_FILE}"
   grep -q "^extraargs=" "$MNT/boot/${ENV_FILE}" || echo "extraargs=${EXTRA_KERNEL_ARGS}" | sudo tee -a "$MNT/boot/${ENV_FILE}" >/dev/null
@@ -151,7 +151,7 @@ label ${BOARD_HOST}-default
       linux /boot/${VMLINUX_BASE}
 ${INITRD_LINE}
       fdt /boot/board.dtb
-      append root=${ROOT_DEV} rootwait earlycon=uart8250,mmio32,0x02500000 console=ttyS0,115200 console=tty2 loglevel=0 ${EXTRA_KERNEL_ARGS}
+      append root=${ROOT_DEV} rootwait earlycon=uart8250,mmio32,0x02500000 console=ttyS0,115200 console=tty2 ${EXTRA_KERNEL_ARGS}
 EXT_EOF
   # Also ensure uImage uses arm64 architecture header for boot.scr fallback
   sudo mkimage -A arm64 -O linux -T kernel -C none -a 0x41000000 -e 0x41000000 -n "Linux-${KVER_RAW}" -d "$VMLINUX_PATH" "$MNT/boot/uImage" >/dev/null
@@ -304,6 +304,89 @@ ACTION=="add|change", KERNEL=="mmcblk[0-9]", SUBSYSTEM=="block", ATTR{queue/disc
 UDEV_EOF
 sudo ln -sf /dev/null "$MNT/etc/systemd/system/fstrim.timer" 2>/dev/null || true
 sudo ln -sf /dev/null "$MNT/etc/systemd/system/fstrim.service" 2>/dev/null || true
+
+# 5b. PowerVR GPU firmware (BXM-4-64)
+if [ -d "firmware/powervr" ]; then
+  sudo mkdir -p "$MNT/lib/firmware/powervr"
+  sudo cp -rf firmware/powervr/* "$MNT/lib/firmware/powervr/"
+fi
+
+# 5c. First-boot onboarding wizard & filesystem auto-resize
+ONBOARD_SRC="boards/${BOARD_DIR}/scripts/sbc-onboarding"
+[ -f "$ONBOARD_SRC" ] || ONBOARD_SRC="boards/radxa-a7a/scripts/sbc-onboarding"
+if [ -f "$ONBOARD_SRC" ]; then
+  sudo cp -f "$ONBOARD_SRC" "$MNT/usr/local/bin/sbc-onboarding"
+  sudo chmod 0755 "$MNT/usr/local/bin/sbc-onboarding"
+  sudo ln -sf sbc-onboarding "$MNT/usr/local/bin/radxa-onboarding"
+fi
+ONBOARD_PROF="boards/${BOARD_DIR}/scripts/99-sbc-onboarding.sh"
+[ -f "$ONBOARD_PROF" ] || ONBOARD_PROF="boards/radxa-a7a/scripts/99-sbc-onboarding.sh"
+if [ -f "$ONBOARD_PROF" ]; then
+  sudo rm -f "$MNT/etc/profile.d/"*onboarding*.sh 2>/dev/null || true
+  sudo cp -f "$ONBOARD_PROF" "$MNT/etc/profile.d/99-sbc-onboarding.sh"
+  sudo chmod 0644 "$MNT/etc/profile.d/99-sbc-onboarding.sh"
+fi
+sudo rm -f "$MNT/var/lib/misc/.sbc_onboarding_done" "$MNT/var/lib/radxa/.onboarding_done" "$MNT/var/lib/orangepi/.onboarding_done" "$MNT/var/lib/bananapi/.onboarding_done" 2>/dev/null || true
+
+RESIZE_SRC="boards/${BOARD_DIR}/scripts/sbc-resize-filesystem"
+[ -f "$RESIZE_SRC" ] || RESIZE_SRC="boards/radxa-a7a/scripts/sbc-resize-filesystem"
+if [ -f "$RESIZE_SRC" ]; then
+  sudo cp -f "$RESIZE_SRC" "$MNT/usr/local/bin/sbc-resize-filesystem"
+  sudo chmod 0755 "$MNT/usr/local/bin/sbc-resize-filesystem"
+  sudo tee "$MNT/etc/systemd/system/sbc-resize-filesystem.service" >/dev/null << RESIZE_EOF
+[Unit]
+Description=Auto-resize root filesystem on first boot
+DefaultDependencies=no
+After=local-fs.target
+Before=basic.target systemd-journald.service
+ConditionPathExists=!/var/lib/misc/.filesystem_resized
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/sbc-resize-filesystem
+StandardOutput=journal+console
+StandardError=journal+console
+RemainAfterExit=yes
+
+[Install]
+WantedBy=basic.target
+RESIZE_EOF
+  sudo mkdir -p "$MNT/etc/systemd/system/basic.target.wants"
+  sudo ln -sf /etc/systemd/system/sbc-resize-filesystem.service "$MNT/etc/systemd/system/basic.target.wants/sbc-resize-filesystem.service"
+  sudo rm -f "$MNT/var/lib/misc/.filesystem_resized" 2>/dev/null || true
+fi
+
+# 5d. Full journal + systemd output on UART (ttyS0)
+sudo rm -rf "$MNT/etc/systemd/system/serial-getty@ttyS0.service.d" "$MNT/etc/systemd/system/getty.target.wants/serial-getty@ttyS0.service" 2>/dev/null || true
+sudo ln -sf /dev/null "$MNT/etc/systemd/system/serial-getty@ttyS0.service"
+sudo mkdir -p "$MNT/etc/systemd/journald.conf.d"
+sudo tee "$MNT/etc/systemd/journald.conf.d/uart.conf" >/dev/null << JOURNAL_EOF
+[Journal]
+ForwardToConsole=yes
+TTYPath=/dev/ttyS0
+MaxLevelConsole=info
+JOURNAL_EOF
+sudo tee "$MNT/etc/systemd/system/journal-to-uart.service" >/dev/null << JUART_EOF
+[Unit]
+Description=Stream Systemd Journal to UART (ttyS0)
+After=systemd-journald.service
+Wants=systemd-journald.service
+Conflicts=serial-getty@ttyS0.service
+
+[Service]
+Type=simple
+ExecStart=/bin/sh -c 'exec journalctl -af -n 50 --no-tail > /dev/ttyS0 2>&1'
+Restart=always
+RestartSec=1
+StandardInput=null
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target
+JUART_EOF
+sudo mkdir -p "$MNT/etc/systemd/system/multi-user.target.wants"
+sudo ln -sf /etc/systemd/system/journal-to-uart.service "$MNT/etc/systemd/system/multi-user.target.wants/journal-to-uart.service"
 
 # 6. Strip private WireGuard config
 sudo rm -f "$MNT/etc/wireguard/wg0.conf" "$MNT/etc/systemd/system/multi-user.target.wants/wg-quick@wg0.service"
