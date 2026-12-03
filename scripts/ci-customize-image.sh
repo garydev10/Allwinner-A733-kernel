@@ -124,6 +124,39 @@ if [ -f "$MNT/boot/${ENV_FILE}" ]; then
   grep -q "^extraargs=" "$MNT/boot/${ENV_FILE}" || echo "extraargs=quiet vt.global_cursor_default=0" | sudo tee -a "$MNT/boot/${ENV_FILE}" >/dev/null
 fi
 
+EXTRA_KERNEL_ARGS="quiet vt.global_cursor_default=0 log_buf_len=4M cma=256M cpuidle.off=1 nohz=off net.ifnames=0 regulator_ignore_unused deferred_probe_timeout=5 panic=10"
+if [ -f "$MNT/boot/${ENV_FILE}" ]; then
+  sudo sed -i "s/^extraargs=.*/extraargs=${EXTRA_KERNEL_ARGS}/" "$MNT/boot/${ENV_FILE}"
+  grep -q "^extraargs=" "$MNT/boot/${ENV_FILE}" || echo "extraargs=${EXTRA_KERNEL_ARGS}" | sudo tee -a "$MNT/boot/${ENV_FILE}" >/dev/null
+fi
+
+VMLINUX_PATH=$(find "$MNT/boot" -maxdepth 1 -type f \( -name "vmlinux-*" -o -name "Image" \) | head -n 1)
+INITRD_PATH=$(find "$MNT/boot" -maxdepth 1 -type f -name "initrd.img-*" | head -n 1)
+ROOT_UUID=$(sudo blkid -s UUID -o value "${LOOP}p1" 2>/dev/null || true)
+ROOT_DEV="/dev/mmcblk0p1"
+[ -n "$ROOT_UUID" ] && ROOT_DEV="UUID=${ROOT_UUID}"
+
+if [ -n "$VMLINUX_PATH" ]; then
+  VMLINUX_BASE=$(basename "$VMLINUX_PATH")
+  INITRD_LINE=""
+  [ -n "$INITRD_PATH" ] && INITRD_LINE="      initrd /boot/$(basename "$INITRD_PATH")"
+  sudo mkdir -p "$MNT/boot/extlinux"
+  sudo tee "$MNT/boot/extlinux/extlinux.conf" >/dev/null << EXT_EOF
+menu title ${BOARD_NAME} Boot Options
+timeout 3
+default ${BOARD_HOST}-default
+
+label ${BOARD_HOST}-default
+      menu label Linux ${KVER_RAW} (${BOARD_NAME} - board.dtb)
+      linux /boot/${VMLINUX_BASE}
+${INITRD_LINE}
+      fdt /boot/board.dtb
+      append root=${ROOT_DEV} rootfstype=ext4 rootwait rootdelay=1 earlycon=uart8250,mmio32,0x02500000 console=tty2 console=ttyS0,115200 loglevel=0 ${EXTRA_KERNEL_ARGS} swiotlb=65536 clk_ignore_unused
+EXT_EOF
+  # Also ensure uImage uses arm64 architecture header for boot.scr fallback
+  sudo mkimage -A arm64 -O linux -T kernel -C none -a 0x41000000 -e 0x41000000 -n "Linux-${KVER_RAW}" -d "$VMLINUX_PATH" "$MNT/boot/uImage" >/dev/null
+fi
+
 if [ -f "$MNT/boot/boot.cmd" ]; then
   sudo sed -i \
     -e "s/orangepiEnv\.txt/${ENV_FILE}/g" \
@@ -133,14 +166,8 @@ if [ -f "$MNT/boot/boot.cmd" ]; then
     -e "s/splash=verbose/quiet vt.global_cursor_default=0/g" \
     -e "s/sun60i-a733-orangepi-4-pro\.dtb/${DTB_NAME}/g" \
     "$MNT/boot/boot.cmd"
-  sudo mkimage -C none -A arm -T script -d "$MNT/boot/boot.cmd" "$MNT/boot/boot.scr"
+  sudo mkimage -C none -A arm64 -T script -d "$MNT/boot/boot.cmd" "$MNT/boot/boot.scr"
 fi
-
-for f in "$MNT/boot/extlinux/extlinux.conf" "$MNT/extlinux/extlinux.conf"; do
-  if [ -f "$f" ]; then
-    sudo sed -i "s/console=tty1/console=tty2/g; s/loglevel=4/loglevel=0 quiet vt.global_cursor_default=0/g; s|sun60i-a733-[^ ]*\.dtb|board.dtb|g" "$f"
-  fi
-done
 
 # 3. Full branding cleanup & board identity
 sudo rm -f "$MNT/etc/orangepi"* "$MNT/etc/motd" "$MNT/etc/legal" \
