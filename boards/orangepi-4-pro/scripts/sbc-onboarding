@@ -1,0 +1,327 @@
+#!/bin/bash
+# =====================================================================
+# Universal First-Boot Onboarding Wizard for Allwinner A733 SBCs
+# Supports: Radxa Cubie A7A, A7S, Orange Pi 4 Pro, Banana Pi BPI-M8
+# OS Support: Ubuntu 24.04 (Noble) & Debian 13 (Trixie)
+# =====================================================================
+
+FLAG_FILE="/var/lib/misc/.sbc_onboarding_done"
+
+# Legacy compatibility flags
+[ -f /var/lib/radxa/.onboarding_done ] && exit 0
+[ -f /var/lib/orangepi/.onboarding_done ] && exit 0
+[ -f /var/lib/bananapi/.onboarding_done ] && exit 0
+[ -f "$FLAG_FILE" ] && exit 0
+
+# Only run in an interactive terminal
+if [ ! -t 0 ] || [ -z "$TERM" ] || [ "$TERM" = "dumb" ]; then
+  exit 0
+fi
+
+# Ensure root privileges
+if [ "$(id -u)" -ne 0 ]; then
+  if command -v sudo >/dev/null 2>&1; then
+    exec sudo "$0" "$@"
+  else
+    echo "[-] Please run onboarding with sudo."
+    exit 1
+  fi
+fi
+
+mkdir -p /var/lib/misc /var/lib/radxa /var/lib/orangepi /var/lib/bananapi 2>/dev/null || true
+chmod 1777 /tmp /var/tmp 2>/dev/null || true
+
+# 1. Detect Hardware & Distribution
+BOARD_MODEL="$(tr -d '\0' < /sys/firmware/devicetree/base/model 2>/dev/null || true)"
+if [ -z "$BOARD_MODEL" ]; then
+  BOARD_MODEL="$(cat /etc/hostname 2>/dev/null || echo 'Allwinner A733 Device')"
+fi
+
+OS_ID="ubuntu"
+OS_CODENAME="noble"
+if [ -f /etc/os-release ]; then
+  . /etc/os-release
+  OS_ID="${ID:-ubuntu}"
+  OS_CODENAME="${VERSION_CODENAME:-noble}"
+fi
+
+# Ubuntu aubergine (pink/purple) whiptail palette across both Debian and Ubuntu
+export NEWT_COLORS='
+root=,magenta
+checkbox=,magenta
+entry=,magenta
+label=magenta,
+actlistbox=,magenta
+helpline=,magenta
+roottext=,magenta
+emptyscale=magenta
+disabledentry=magenta,
+'
+
+# Detect Primary Non-Root User (prefer SUDO_USER / board user over UID 1000)
+TARGET_USER=""
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && id "$SUDO_USER" >/dev/null 2>&1; then
+  TARGET_USER="$SUDO_USER"
+fi
+if [ -z "$TARGET_USER" ]; then
+  for cand in radxa bananapi alarm orangepi; do
+    if id "$cand" >/dev/null 2>&1; then
+      TARGET_USER="$cand"
+      break
+    fi
+  done
+fi
+if [ -z "$TARGET_USER" ]; then
+  TARGET_USER="$(id -un 1000 2>/dev/null || true)"
+fi
+[ -z "$TARGET_USER" ] && TARGET_USER="radxa"
+
+# Initialize AIC8800 Wi-Fi 6 hardware immediately in background to prevent 1440s watchdog timeout
+if [ -x /usr/local/bin/aic8800-start.sh ]; then
+  /usr/local/bin/aic8800-start.sh >/dev/null 2>&1 || true
+elif [ -x /usr/local/bin/aic8800-bringup.sh ]; then
+  /usr/local/bin/aic8800-bringup.sh >/dev/null 2>&1 || true
+fi
+
+# Ensure root filesystem is expanded to full media capacity
+if [ ! -f /var/lib/misc/.filesystem_resized ]; then
+  if [ -x /usr/local/bin/sbc-resize-filesystem ]; then
+    /usr/local/bin/sbc-resize-filesystem >/dev/null 2>&1 || true
+  fi
+fi
+
+has_whiptail() {
+  command -v whiptail >/dev/null 2>&1 && [ "$(tput lines 2>/dev/null || echo 24)" -ge 12 ] && [ "$(tput cols 2>/dev/null || echo 80)" -ge 40 ]
+}
+
+# =====================================================================
+# Mode A: Whiptail Interactive TUI
+# =====================================================================
+if has_whiptail; then
+  whiptail --title "${BOARD_MODEL} Setup" --msgbox "Welcome to ${BOARD_MODEL}!\n\nThis first-boot onboarding wizard will configure:\n  1. Security: Set a new secure password for '${TARGET_USER}'\n  2. Repository: Choose your nearest regional package mirror\n  3. Timezone: Optionally configure your system timezone\n\n(AIC8800 Wi-Fi 6 is initialized; run 'sudo nmtui' after exit to connect)\n\nPress OK to begin." 17 68
+
+  # Step 1: Password Configuration
+  PASS_SUCCESS=0
+  while [ $PASS_SUCCESS -eq 0 ]; do
+    NEW_PASS=$(whiptail --title "Step 1/3: Account Security" --passwordbox "Enter a new password for '${TARGET_USER}':" 10 60 3>&1 1>&2 2>&3)
+    [ $? -ne 0 ] && continue
+
+    if [ -z "$NEW_PASS" ]; then
+      whiptail --title "Error" --msgbox "Password cannot be empty. Please enter a valid password." 8 55
+      continue
+    fi
+
+    if [ "$NEW_PASS" = "$TARGET_USER" ] || [ "$NEW_PASS" = "1234" ]; then
+      whiptail --title "Insecure Password" --msgbox "You cannot keep the default password '${NEW_PASS}'. Please choose a new secure password." 9 60
+      continue
+    fi
+
+    CONFIRM_PASS=$(whiptail --title "Step 1/3: Confirm Password" --passwordbox "Re-enter the new password to confirm:" 10 60 3>&1 1>&2 2>&3)
+    [ $? -ne 0 ] && continue
+
+    if [ "$NEW_PASS" != "$CONFIRM_PASS" ]; then
+      whiptail --title "Mismatch" --msgbox "Passwords do not match. Please try again." 8 50
+      continue
+    fi
+
+    if echo "${TARGET_USER}:${NEW_PASS}" | chpasswd; then
+      PASS_SUCCESS=1
+    else
+      whiptail --title "Error" --msgbox "Failed to update password for ${TARGET_USER}. Please try again." 8 60
+    fi
+
+    if whiptail --title "Root Password Sync" --yesno "Would you also like to set the 'root' password to match this new password?" 10 65; then
+      echo "root:$NEW_PASS" | chpasswd
+    fi
+  done
+
+  # Step 2: Regional Mirror Selection
+  if [ "$OS_ID" = "debian" ]; then
+    MIRROR_CHOICE=$(whiptail --title "Step 2/3: Debian Package Mirror" --menu "Select the fastest Debian repository mirror for your region:" 19 76 7 \
+      "official" "Debian Worldwide (deb.debian.org - Default)" \
+      "uk"       "United Kingdom (ftp.uk.debian.org)" \
+      "de"       "Germany / EU (ftp.de.debian.org)" \
+      "us"       "North America (ftp.us.debian.org)" \
+      "tuna"     "Asia / China (Tsinghua University TUNA)" \
+      "aliyun"   "Asia / China (Alibaba Cloud)" \
+      "custom"   "Enter custom mirror URL manually" 3>&1 1>&2 2>&3)
+
+    DEB_MIRROR="http://deb.debian.org/debian/"
+    case "$MIRROR_CHOICE" in
+      uk) DEB_MIRROR="http://ftp.uk.debian.org/debian/" ;;
+      de) DEB_MIRROR="http://ftp.de.debian.org/debian/" ;;
+      us) DEB_MIRROR="http://ftp.us.debian.org/debian/" ;;
+      tuna) DEB_MIRROR="https://mirrors.tuna.tsinghua.edu.cn/debian/" ;;
+      aliyun) DEB_MIRROR="http://mirrors.aliyun.com/debian/" ;;
+      custom)
+        CUSTOM_URL=$(whiptail --title "Custom Mirror URL" --inputbox "Enter custom Debian repository URL:" 10 65 "http://" 3>&1 1>&2 2>&3)
+        [ -n "$CUSTOM_URL" ] && DEB_MIRROR="$CUSTOM_URL"
+        ;;
+      official|*) DEB_MIRROR="http://deb.debian.org/debian/" ;;
+    esac
+
+    cat << DEBIAN_EOF > /etc/apt/sources.list
+deb $DEB_MIRROR $OS_CODENAME main contrib non-free non-free-firmware
+deb $DEB_MIRROR $OS_CODENAME-updates main contrib non-free non-free-firmware
+deb http://security.debian.org/debian-security ${OS_CODENAME}-security main contrib non-free non-free-firmware
+DEBIAN_EOF
+    FINAL_MIRROR="$DEB_MIRROR"
+  else
+    # Ubuntu Ports
+    MIRROR_CHOICE=$(whiptail --title "Step 2/3: Ubuntu Package Mirror" --menu "Select the fastest Ubuntu Ports repository mirror for your region:" 19 76 7 \
+      "canonical" "Canonical Worldwide Anycast (ports.ubuntu.com - Default)" \
+      "uk"        "United Kingdom (uk.ports.ubuntu.com)" \
+      "de"        "Germany / EU (de.ports.ubuntu.com)" \
+      "us"        "North America (us.ports.ubuntu.com)" \
+      "tuna"      "Asia / China (Tsinghua University TUNA)" \
+      "aliyun"    "Asia / China (Alibaba Cloud)" \
+      "custom"    "Enter custom mirror URL manually" 3>&1 1>&2 2>&3)
+
+    UB_MIRROR="http://ports.ubuntu.com/ubuntu-ports/"
+    case "$MIRROR_CHOICE" in
+      uk) UB_MIRROR="http://uk.ports.ubuntu.com/ubuntu-ports/" ;;
+      de) UB_MIRROR="http://de.ports.ubuntu.com/ubuntu-ports/" ;;
+      us) UB_MIRROR="http://us.ports.ubuntu.com/ubuntu-ports/" ;;
+      tuna) UB_MIRROR="https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/" ;;
+      aliyun) UB_MIRROR="http://mirrors.aliyun.com/ubuntu-ports/" ;;
+      custom)
+        CUSTOM_URL=$(whiptail --title "Custom Mirror URL" --inputbox "Enter custom Ubuntu Ports repository URL:" 10 65 "http://" 3>&1 1>&2 2>&3)
+        [ -n "$CUSTOM_URL" ] && UB_MIRROR="$CUSTOM_URL"
+        ;;
+      canonical|*) UB_MIRROR="http://ports.ubuntu.com/ubuntu-ports/" ;;
+    esac
+
+    mkdir -p /etc/apt/sources.list.d
+    cat << UBUNTU_EOF > /etc/apt/sources.list.d/ubuntu.sources
+Types: deb
+URIs: $UB_MIRROR
+Suites: $OS_CODENAME ${OS_CODENAME}-security ${OS_CODENAME}-updates ${OS_CODENAME}-backports
+Components: main restricted universe multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+UBUNTU_EOF
+    rm -f /etc/apt/sources.list 2>/dev/null || true
+    FINAL_MIRROR="$UB_MIRROR"
+  fi
+
+  rm -rf /var/lib/apt/lists/*
+  apt-get clean >/dev/null 2>&1 || true
+
+  # Step 3: Optional Timezone
+  if whiptail --title "Step 3/3: Timezone Configuration" --yesno "Current system timezone: $(cat /etc/timezone 2>/dev/null || date +%Z)\n\nWould you like to change your timezone now?" 12 60; then
+    dpkg-reconfigure tzdata
+  fi
+
+  touch "$FLAG_FILE"
+  touch /var/lib/radxa/.onboarding_done 2>/dev/null || true
+  touch /var/lib/orangepi/.onboarding_done 2>/dev/null || true
+  touch /var/lib/bananapi/.onboarding_done 2>/dev/null || true
+
+  whiptail --title "Setup Complete!" --msgbox "Setup is complete!\n\n- Account: ${TARGET_USER} (Password updated)\n- Package Mirror: ${FINAL_MIRROR}\n- AIC8800 Wi-Fi: Active & enabled on boot\n- Platform: ${BOARD_MODEL}\n\nPress OK to enter your session." 14 65
+
+# =====================================================================
+# Mode B: Terminal Text Console Fallback
+# =====================================================================
+else
+  echo "===================================================================="
+  echo "          ${BOARD_MODEL} First-Boot Onboarding Setup                "
+  echo "===================================================================="
+  echo ""
+  
+  PASS_SUCCESS=0
+  while [ $PASS_SUCCESS -eq 0 ]; do
+    read -s -p "Enter new password for '${TARGET_USER}': " NEW_PASS
+    echo ""
+    if [ -z "$NEW_PASS" ] || [ "$NEW_PASS" = "$TARGET_USER" ]; then
+      echo "[-] Password cannot be empty or default. Please try again."
+      continue
+    fi
+    read -s -p "Confirm new password: " CONFIRM_PASS
+    echo ""
+    if [ "$NEW_PASS" != "$CONFIRM_PASS" ]; then
+      echo "[-] Passwords do not match. Please try again."
+      continue
+    fi
+    if echo "${TARGET_USER}:${NEW_PASS}" | chpasswd; then
+      PASS_SUCCESS=1
+    else
+      whiptail --title "Error" --msgbox "Failed to update password for ${TARGET_USER}. Please try again." 8 60
+    fi
+
+    read -p "Set root password to match this password? [Y/n]: " SYNC_ROOT
+    if [ -z "$SYNC_ROOT" ] || [ "$SYNC_ROOT" = "y" ] || [ "$SYNC_ROOT" = "Y" ]; then
+      echo "root:$NEW_PASS" | chpasswd
+    fi
+  done
+
+  echo ""
+  echo "Select regional package mirror:"
+  echo "  1) Canonical / Debian Worldwide Anycast (Default)"
+  echo "  2) United Kingdom (UK Mirror)"
+  echo "  3) Germany / EU (DE Mirror)"
+  echo "  4) North America (US Mirror)"
+  echo "  5) Asia / China (Tsinghua TUNA)"
+  echo "  6) Asia / China (Alibaba Cloud)"
+  echo "  7) Custom URL"
+  read -p "Choose option [1-7, default 1]: " M_NUM
+
+  if [ "$OS_ID" = "debian" ]; then
+    DEB_MIRROR="http://deb.debian.org/debian/"
+    case "$M_NUM" in
+      2) DEB_MIRROR="http://ftp.uk.debian.org/debian/" ;;
+      3) DEB_MIRROR="http://ftp.de.debian.org/debian/" ;;
+      4) DEB_MIRROR="http://ftp.us.debian.org/debian/" ;;
+      5) DEB_MIRROR="https://mirrors.tuna.tsinghua.edu.cn/debian/" ;;
+      6) DEB_MIRROR="http://mirrors.aliyun.com/debian/" ;;
+      7) read -p "Enter custom mirror URL: " DEB_MIRROR ;;
+      *) DEB_MIRROR="http://deb.debian.org/debian/" ;;
+    esac
+    cat << DEBIAN_EOF > /etc/apt/sources.list
+deb $DEB_MIRROR $OS_CODENAME main contrib non-free non-free-firmware
+deb $DEB_MIRROR $OS_CODENAME-updates main contrib non-free non-free-firmware
+deb http://security.debian.org/debian-security ${OS_CODENAME}-security main contrib non-free non-free-firmware
+DEBIAN_EOF
+  else
+    UB_MIRROR="http://ports.ubuntu.com/ubuntu-ports/"
+    case "$M_NUM" in
+      2) UB_MIRROR="http://uk.ports.ubuntu.com/ubuntu-ports/" ;;
+      3) UB_MIRROR="http://de.ports.ubuntu.com/ubuntu-ports/" ;;
+      4) UB_MIRROR="http://us.ports.ubuntu.com/ubuntu-ports/" ;;
+      5) UB_MIRROR="https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/" ;;
+      6) UB_MIRROR="http://mirrors.aliyun.com/ubuntu-ports/" ;;
+      7) read -p "Enter custom mirror URL: " UB_MIRROR ;;
+      *) UB_MIRROR="http://ports.ubuntu.com/ubuntu-ports/" ;;
+    esac
+    mkdir -p /etc/apt/sources.list.d
+    cat << UB_EOF > /etc/apt/sources.list.d/ubuntu.sources
+Types: deb
+URIs: $UB_MIRROR
+Suites: $OS_CODENAME ${OS_CODENAME}-security ${OS_CODENAME}-updates ${OS_CODENAME}-backports
+Components: main restricted universe multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+UB_EOF
+    rm -f /etc/apt/sources.list 2>/dev/null || true
+  fi
+
+  rm -rf /var/lib/apt/lists/*
+  apt-get clean >/dev/null 2>&1 || true
+
+  read -p "Configure system timezone? [y/N]: " TZ_ANS
+  if [ "$TZ_ANS" = "y" ] || [ "$TZ_ANS" = "Y" ]; then
+    dpkg-reconfigure tzdata
+  fi
+
+  touch "$FLAG_FILE"
+  touch /var/lib/radxa/.onboarding_done 2>/dev/null || true
+  touch /var/lib/orangepi/.onboarding_done 2>/dev/null || true
+  touch /var/lib/bananapi/.onboarding_done 2>/dev/null || true
+fi
+
+# =====================================================================
+# Post-Exit Terminal Reminder Banner
+# =====================================================================
+echo ""
+echo "======================================================================"
+echo "  [✓] Setup Complete! Welcome to ${BOARD_MODEL}"
+echo "  [i] To configure or update Wi-Fi settings manually, run:  sudo nmtui"
+echo "======================================================================"
+echo ""
