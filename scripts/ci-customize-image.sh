@@ -493,6 +493,19 @@ if [ -d "$MNT/etc/lightdm/lightdm.conf.d" ]; then
   done
 fi
 
+# 5h. Replace Orange Pi XFCE/LightDM wallpapers & panel icon with generic XFCE defaults
+DEFAULT_BG="/usr/share/backgrounds/xfce/xfce-blue.jpg"
+if [ -f "$MNT$DEFAULT_BG" ]; then
+  for cfg_root in "$MNT/etc/skel/.config/xfce4" "$MNT/home/${BOARD_USER}/.config/xfce4" "$MNT/etc/xdg/xfce4" "$MNT/etc/lightdm"; do
+    [ -d "$cfg_root" ] || continue
+    sudo find "$cfg_root" -type f \( -name '*.xml' -o -name '*.conf' \) -exec sed -i \
+      -e "s|/usr/share/backgrounds/orangepi-lightdm/[^\"'<]*|${DEFAULT_BG}|g" \
+      -e "s|/usr/share/backgrounds/orangepi/[^\"'<]*|${DEFAULT_BG}|g" \
+      -e "s|/usr/share/pixmaps/orangepi/orangepi\.png|xfce4-panel-menu|g" {} +
+  done
+  sudo rm -rf "$MNT/usr/share/backgrounds/orangepi" "$MNT/usr/share/backgrounds/orangepi-lightdm" 2>/dev/null || true
+fi
+
 # 6. Strip private WireGuard config
 sudo rm -f "$MNT/etc/wireguard/wg0.conf" "$MNT/etc/systemd/system/multi-user.target.wants/wg-quick@wg0.service"
 
