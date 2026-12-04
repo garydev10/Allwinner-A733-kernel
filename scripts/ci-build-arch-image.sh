@@ -336,6 +336,24 @@ if [ -n "$KVER_DIR" ] && [ -n "$KDIR_SYM" ] && [ -d "drivers/extra/aic8800/drive
   rm -rf "$AIC_TMP"
 fi
 
+# 5f. Build & install sunxi_reboot_fix.ko (A733 hardware watchdog restart handler)
+if [ -n "${KVER_DIR:-}" ] && [ -n "${KDIR_SYM:-}" ] && [ -d "drivers/extra/reboot-fix" ]; then
+  KDIR_SRC=$(dirname "$KDIR_SYM")
+  RF_TMP="/tmp/sunxi_reboot_fix_build_${BOARD_DIR}"
+  rm -rf "$RF_TMP"
+  cp -rf drivers/extra/reboot-fix "$RF_TMP"
+  make -C "$KDIR_SRC" M="$RF_TMP" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- modules -j"$(nproc)"
+  sudo mkdir -p "$MNT/lib/modules/${KVER_DIR}/kernel/drivers/watchdog"
+  sudo install -p -m 644 "$RF_TMP/sunxi_reboot_fix.ko" "$MNT/lib/modules/${KVER_DIR}/kernel/drivers/watchdog/sunxi_reboot_fix.ko"
+  sudo depmod -b "$MNT" "$KVER_DIR"
+  sudo mkdir -p "$MNT/etc/modules-load.d"
+  echo "sunxi_reboot_fix" | sudo tee "$MNT/etc/modules-load.d/sunxi_reboot_fix.conf" >/dev/null
+  if [ -f "$MNT/etc/modules" ] && ! grep -qx "sunxi_reboot_fix" "$MNT/etc/modules"; then
+    echo "sunxi_reboot_fix" | sudo tee -a "$MNT/etc/modules" >/dev/null
+  fi
+  rm -rf "$RF_TMP"
+fi
+
 # AIC8800 Wi-Fi 6 + MMC discard protection
 if [ -f "boards/${BOARD_DIR}/scripts/aic8800-start.sh" ]; then
   sudo cp -f "boards/${BOARD_DIR}/scripts/aic8800-start.sh" "$MNT/usr/local/bin/aic8800-start.sh"
