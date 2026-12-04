@@ -1,0 +1,48 @@
+--- a/drivers/usb/typec/tcpm/tcpci.c	2026-12-04 18:01:00.924910262 +0000
++++ b/drivers/usb/typec/tcpm/tcpci.c	2026-12-04 18:01:20.241172053 +0000
+@@ -716,7 +716,9 @@
+ 	int irq_ret;
+ 	unsigned int raw;
+ 
+-	tcpci_read16(tcpci, TCPC_ALERT, &status);
++	ret = tcpci_read16(tcpci, TCPC_ALERT, &status);
++	if (ret < 0 || status == 0xffff)
++		return IRQ_NONE;
+ 	irq_ret = status & tcpci->alert_mask;
+ 
+ process_status:
+@@ -763,8 +765,13 @@
+ 		tcpci_read16(tcpci, TCPC_RX_HDR, &header);
+ 		msg.header = cpu_to_le16(header);
+ 
+-		if (WARN_ON(payload_cnt > sizeof(msg.payload)))
+-			payload_cnt = sizeof(msg.payload);
++		if (payload_cnt > sizeof(msg.payload)) {
++			dev_warn_ratelimited(tcpci->dev,
++					     "tcpci: invalid RX byte cnt %u, dropping\n",
++					     cnt);
++			tcpci_write16(tcpci, TCPC_ALERT, TCPC_ALERT_RX_STATUS);
++			goto skip_rx;
++		}
+ 
+ 		if (payload_cnt > 0)
+ 			regmap_raw_read(tcpci->regmap, TCPC_RX_DATA,
+@@ -775,6 +782,7 @@
+ 
+ 		tcpm_pd_receive(tcpci->port, &msg, TCPC_TX_SOP);
+ 	}
++skip_rx:
+ 
+ 	if (tcpci->data->vbus_vsafe0v && (status & TCPC_ALERT_EXTENDED_STATUS)) {
+ 		ret = regmap_read(tcpci->regmap, TCPC_EXTENDED_STATUS, &raw);
+@@ -792,7 +800,9 @@
+ 	else if (status & TCPC_ALERT_TX_FAILED)
+ 		tcpm_pd_transmit_complete(tcpci->port, TCPC_TX_FAILED);
+ 
+-	tcpci_read16(tcpci, TCPC_ALERT, &status);
++	ret = tcpci_read16(tcpci, TCPC_ALERT, &status);
++	if (ret < 0 || status == 0xffff)
++		return IRQ_RETVAL(irq_ret);
+ 
+ 	if (status & tcpci->alert_mask)
+ 		goto process_status;
