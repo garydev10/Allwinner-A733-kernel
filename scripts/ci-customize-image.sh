@@ -478,6 +478,21 @@ if [ -n "${KVER_DIR:-}" ] && [ -n "${KDIR_SYM:-}" ] && [ -d "drivers/extra/reboo
   rm -rf "$RF_TMP"
 fi
 
+# 5g. Xorg sunxi-drm modesetting & LightDM board-user branding
+if [ -f "overlay/etc/X11/xorg.conf.d/20-modesetting.conf" ]; then
+  sudo mkdir -p "$MNT/etc/X11/xorg.conf.d"
+  sudo rm -f "$MNT/etc/X11/xorg.conf.d/"*orangepi* "$MNT/etc/X11/xorg.conf.d/"*fbturbo* "$MNT/etc/X11/xorg.conf.d/"*armsoc* 2>/dev/null || true
+  sudo cp -f "overlay/etc/X11/xorg.conf.d/20-modesetting.conf" "$MNT/etc/X11/xorg.conf.d/20-modesetting.conf"
+fi
+if [ -d "$MNT/etc/lightdm/lightdm.conf.d" ]; then
+  for lcf in "$MNT/etc/lightdm/lightdm.conf.d/"*orangepi*; do
+    [ -e "$lcf" ] || continue
+    new_lcf="$(dirname "$lcf")/$(basename "$lcf" | sed 's/orangepi/a733-allwinner/g')"
+    sudo mv -f "$lcf" "$new_lcf"
+    sudo sed -i "s/orangepi/${BOARD_USER}/g" "$new_lcf" 2>/dev/null || true
+  done
+fi
+
 # 6. Strip private WireGuard config
 sudo rm -f "$MNT/etc/wireguard/wg0.conf" "$MNT/etc/systemd/system/multi-user.target.wants/wg-quick@wg0.service"
 

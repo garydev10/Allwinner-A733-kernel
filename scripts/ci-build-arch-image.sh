@@ -354,6 +354,12 @@ if [ -n "${KVER_DIR:-}" ] && [ -n "${KDIR_SYM:-}" ] && [ -d "drivers/extra/reboo
   rm -rf "$RF_TMP"
 fi
 
+# Xorg sunxi-drm modesetting config
+if [ -f "overlay/etc/X11/xorg.conf.d/20-modesetting.conf" ]; then
+  sudo mkdir -p "$MNT/etc/X11/xorg.conf.d"
+  sudo cp -f "overlay/etc/X11/xorg.conf.d/20-modesetting.conf" "$MNT/etc/X11/xorg.conf.d/20-modesetting.conf"
+fi
+
 # AIC8800 Wi-Fi 6 + MMC discard protection
 if [ -f "boards/${BOARD_DIR}/scripts/aic8800-start.sh" ]; then
   sudo cp -f "boards/${BOARD_DIR}/scripts/aic8800-start.sh" "$MNT/usr/local/bin/aic8800-start.sh"
