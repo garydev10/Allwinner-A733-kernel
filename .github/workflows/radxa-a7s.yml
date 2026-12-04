@@ -3,7 +3,7 @@ name: Build Radxa Cubie A7S Image
 on:
   schedule:
     # Daily Radxa Cubie A7S release at 08:00 UTC (staggered 6h apart)
-    - cron: '0 8 * * *'
+    - cron: '23 8 * * *'
   workflow_dispatch:
     inputs:
       release:

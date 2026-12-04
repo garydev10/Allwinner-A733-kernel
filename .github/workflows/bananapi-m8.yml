@@ -3,7 +3,7 @@ name: Build Banana Pi BPI-M8 Image
 on:
   schedule:
     # Daily Banana Pi BPI-M8 release at 14:00 UTC (staggered 6h apart)
-    - cron: '0 14 * * *'
+    - cron: '37 14 * * *'
   workflow_dispatch:
     inputs:
       release:
