@@ -1,0 +1,110 @@
+--- a/drivers/i2c/busses/i2c-mv64xxx.c	2026-12-04 16:04:28.566393076 +0000
++++ b/drivers/i2c/busses/i2c-mv64xxx.c	2026-12-04 16:05:11.678975850 +0000
+@@ -26,6 +26,7 @@
+ #include <linux/clk.h>
+ #include <linux/err.h>
+ #include <linux/delay.h>
++#include <linux/iopoll.h>
+ 
+ #define MV64XXX_I2C_BAUD_DIV_N(val)			(val & 0x7)
+ #define MV64XXX_I2C_BAUD_DIV_M(val)			((val & 0xf) << 3)
+@@ -198,6 +199,19 @@
+  *****************************************************************************
+  */
+ 
++static int
++mv64xxx_i2c_wait_idle(struct mv64xxx_i2c_data *drv_data)
++{
++	u32 ctrl, status;
++
++	return readl_poll_timeout_atomic(drv_data->reg_base + drv_data->reg_offsets.control,
++		ctrl,
++		!(ctrl & MV64XXX_I2C_REG_CONTROL_STOP) &&
++		((status = readl(drv_data->reg_base + drv_data->reg_offsets.status)) ==
++		 MV64XXX_I2C_STATUS_NO_STATUS),
++		10, 2000);
++}
++
+ /* Reset hardware and initialize FSM */
+ static void
+ mv64xxx_i2c_hw_init(struct mv64xxx_i2c_data *drv_data)
+@@ -218,6 +232,11 @@
+ 	writel(0, drv_data->reg_base + drv_data->reg_offsets.ext_addr);
+ 	writel(MV64XXX_I2C_REG_CONTROL_TWSIEN | MV64XXX_I2C_REG_CONTROL_STOP,
+ 		drv_data->reg_base + drv_data->reg_offsets.control);
++	if (drv_data->irq_clear_inverted) {
++		writel(MV64XXX_I2C_REG_CONTROL_TWSIEN | MV64XXX_I2C_REG_CONTROL_IFLG,
++			drv_data->reg_base + drv_data->reg_offsets.control);
++		mv64xxx_i2c_wait_idle(drv_data);
++	}
+ 
+ 	if (drv_data->errata_delay)
+ 		udelay(5);
+@@ -342,6 +361,8 @@
+ 	drv_data->aborting = 0;
+ 	drv_data->rc = 0;
+ 
++	if (drv_data->irq_clear_inverted && mv64xxx_i2c_wait_idle(drv_data))
++		mv64xxx_i2c_hw_init(drv_data);
+ 	mv64xxx_i2c_prepare_for_io(drv_data, drv_data->msgs);
+ 	writel(drv_data->cntl_bits | MV64XXX_I2C_REG_CONTROL_START,
+ 	       drv_data->reg_base + drv_data->reg_offsets.control);
+@@ -408,8 +429,16 @@
+ 			readl(drv_data->reg_base + drv_data->reg_offsets.data);
+ 		if (!drv_data->atomic)
+ 			drv_data->cntl_bits &= ~MV64XXX_I2C_REG_CONTROL_INTEN;
+-		writel(drv_data->cntl_bits | MV64XXX_I2C_REG_CONTROL_STOP,
+-			drv_data->reg_base + drv_data->reg_offsets.control);
++		if (drv_data->irq_clear_inverted) {
++			writel((drv_data->cntl_bits & ~MV64XXX_I2C_REG_CONTROL_IFLG) |
++			       MV64XXX_I2C_REG_CONTROL_STOP,
++			       drv_data->reg_base + drv_data->reg_offsets.control);
++			writel(drv_data->cntl_bits,
++			       drv_data->reg_base + drv_data->reg_offsets.control);
++		} else {
++			writel(drv_data->cntl_bits | MV64XXX_I2C_REG_CONTROL_STOP,
++			       drv_data->reg_base + drv_data->reg_offsets.control);
++		}
+ 		drv_data->block = 0;
+ 		if (drv_data->errata_delay)
+ 			udelay(5);
+@@ -427,8 +456,16 @@
+ 	case MV64XXX_I2C_ACTION_SEND_STOP:
+ 		if (!drv_data->atomic)
+ 			drv_data->cntl_bits &= ~MV64XXX_I2C_REG_CONTROL_INTEN;
+-		writel(drv_data->cntl_bits | MV64XXX_I2C_REG_CONTROL_STOP,
+-			drv_data->reg_base + drv_data->reg_offsets.control);
++		if (drv_data->irq_clear_inverted) {
++			writel((drv_data->cntl_bits & ~MV64XXX_I2C_REG_CONTROL_IFLG) |
++			       MV64XXX_I2C_REG_CONTROL_STOP,
++			       drv_data->reg_base + drv_data->reg_offsets.control);
++			writel(drv_data->cntl_bits,
++			       drv_data->reg_base + drv_data->reg_offsets.control);
++		} else {
++			writel(drv_data->cntl_bits | MV64XXX_I2C_REG_CONTROL_STOP,
++			       drv_data->reg_base + drv_data->reg_offsets.control);
++		}
+ 		drv_data->block = 0;
+ 		wake_up(&drv_data->waitq);
+ 		break;
+@@ -583,6 +620,9 @@
+ 		}
+ 	} else
+ 		spin_unlock_irqrestore(&drv_data->lock, flags);
++
++	if (drv_data->irq_clear_inverted && !drv_data->rc)
++		mv64xxx_i2c_wait_idle(drv_data);
+ }
+ 
+ static void mv64xxx_i2c_wait_polling(struct mv64xxx_i2c_data *drv_data)
+@@ -1045,7 +1085,9 @@
+ 	pm_runtime_set_autosuspend_delay(&pd->dev, MSEC_PER_SEC);
+ 	pm_runtime_use_autosuspend(&pd->dev);
+ 	pm_runtime_enable(&pd->dev);
+-	if (!pm_runtime_enabled(&pd->dev)) {
++	if (drv_data->irq_clear_inverted)
++		pm_runtime_forbid(&pd->dev);
++	if (!pm_runtime_enabled(&pd->dev) || drv_data->irq_clear_inverted) {
+ 		rc = mv64xxx_i2c_runtime_resume(&pd->dev);
+ 		if (rc)
+ 			goto exit_disable_pm;
