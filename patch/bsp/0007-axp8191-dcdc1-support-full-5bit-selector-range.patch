@@ -1,0 +1,19 @@
+--- a/bsp/drivers/power/regulator/axp2101-regulator.c
++++ b/bsp/drivers/power/regulator/axp2101-regulator.c
+@@ -1268,6 +1268,7 @@
+ 
+ static struct linear_range axp8191_dcdc1_ranges[] = {
+ 	REGULATOR_LINEAR_RANGE(1000000, 0x0, 0x1c, 100000),
++	REGULATOR_LINEAR_RANGE(3800000, 0x1d, 0x1f, 0),
+ };
+ 
+ static struct linear_range axp8191_dcdc2_ranges[] = {
+@@ -1317,7 +1318,7 @@
+ static const struct regulator_desc axp8191_regulators[] = {
+ 	AXP_DESC_RANGES_VOL_DELAY
+ 			(AXP8191, DCDC1, "dcdc1", "vin-ps", axp8191_dcdc1_ranges,
+-			0x1d, AXP8191_DC1OUT_VOL, GENMASK(4, 0),
++			0x20, AXP8191_DC1OUT_VOL, GENMASK(4, 0),
+ 			AXP8191_DCDC_CTL1, BIT(0)),
+ 	AXP_DESC_RANGES_VOL_DELAY
+ 			(AXP8191, DCDC2, "dcdc2", "vin-ps", axp8191_dcdc2_ranges,
